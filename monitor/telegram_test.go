@@ -30,8 +30,8 @@ func TestCheckCombinesRankedAlertsWithoutActiveBatchWait(t *testing.T) {
 		t.Fatalf("同轮应合并为一条：sent=%d messages=%d err=%v", len(result.Sent), len(f.messages), err)
 	}
 	message := f.messages[0]
-	if strings.Index(message, "ALPHAUSDT") > strings.Index(message, "BETAUSDT") || strings.Count(message, "检查时间：") != 2 {
-		t.Fatalf("消息必须按涨幅排序且保留完整合约结果：%s", message)
+	if strings.Index(message, "ALPHAUSDT") > strings.Index(message, "BETAUSDT") || strings.Count(message, "🚀 <b>上涨提醒</b>") != 1 || strings.Count(message, "现价 <code>") != 2 {
+		t.Fatalf("消息必须按涨幅排序、共用头部且保留完整合约结果：%s", message)
 	}
 }
 
@@ -52,7 +52,7 @@ func TestCheckSplitsCompleteUnicodeBlocksAndPacesMessages(t *testing.T) {
 		t.Fatalf("需按完整合约拆成两条，sent=%d messages=%d err=%v", len(result.Sent), len(f.messages), err)
 	}
 	for i, message := range f.messages {
-		if len(utf16.Encode([]rune(message))) > 4096 || strings.Count(message, "检查时间：") != 1 {
+		if len(utf16.Encode([]rune(message))) > 4096 || strings.Count(message, "🚀 <b>上涨提醒</b>") != 1 || strings.Count(message, "现价 <code>") != 1 {
 			t.Fatalf("第 %d 条长度超限或拆散合约", i)
 		}
 	}
@@ -204,8 +204,8 @@ func TestCheckExpiresSignalsAtEarlierOfCheckIntervalAndOneMinute(t *testing.T) {
 
 func TestCheckCancelDuringSplitWaitPreservesAlreadyDeliveredCooldown(t *testing.T) {
 	f := newFixture(t)
-	alpha := "ALPHA" + strings.Repeat("甲", 1900)
-	beta := "BETA" + strings.Repeat("乙", 1900)
+	alpha := "ALPHA" + strings.Repeat("甲", 2050)
+	beta := "BETA" + strings.Repeat("乙", 2050)
 	f.add(alpha, "201", "1", "3.01", "10", "12")
 	f.add(beta, "150", "1", "2.5", "10", "12")
 	now := time.Date(2026, 1, 12, 1, 0, 0, 0, time.UTC)
@@ -322,17 +322,17 @@ func TestCheckMergesMultiBranchAlertsInRankOrderAndSplitsWithinLimit(t *testing.
 		t.Fatalf("同轮多分支达标应按排名合并为一条：sent=%+v messages=%v err=%v", result.Sent, f.messages, err)
 	}
 	msg := f.messages[0]
-	dailyIdx := strings.Index(msg, "合约：DAILYUSDT\n命中条件：24 小时涨幅\n涨幅排名：1")
-	bothIdx := strings.Index(msg, "合约：BOTHUSDT\n命中条件：24 小时涨幅与已收盘周线涨幅\n涨幅排名：2")
-	weekIdx := strings.Index(msg, "合约：WEEKUSDT\n命中条件：已收盘周线涨幅\n涨幅排名：3")
-	if dailyIdx < 0 || bothIdx < 0 || weekIdx < 0 || !(dailyIdx < bothIdx && bothIdx < weekIdx) || strings.Count(msg, "检查时间：") != 3 {
+	dailyIdx := strings.Index(msg, "<b>#1</b> <code>DAILYUSDT</code>（24h 涨幅）\n24h <b>+210.00%</b> ｜ 上周 +10.00% ｜ 现价 <code>31</code>")
+	bothIdx := strings.Index(msg, "<b>#2</b> <code>BOTHUSDT</code>（24h + 周线）\n24h <b>+150.00%</b> ｜ 上周 <b>+40.00%</b> ｜ 现价 <code>25</code>")
+	weekIdx := strings.Index(msg, "<b>#3</b> <code>WEEKUSDT</code>（已收盘周线）\n24h -2.50% ｜ 上周 <b>+30.00%</b> ｜ 现价 <code>9.75</code>")
+	if dailyIdx < 0 || bothIdx < 0 || weekIdx < 0 || !(dailyIdx < bothIdx && bothIdx < weekIdx) || strings.Count(msg, "🚀 <b>上涨提醒</b>") != 1 {
 		t.Fatalf("多分支合并顺序或命中条件不正确：%s", msg)
 	}
 
 	// 超过 4096 UTF-16 编码单元时，多分支合约块应按完整合约拆分并遵守每秒一条限速。
 	f2 := newFixture(t)
 	dailyLong := "DAILY" + strings.Repeat("🚀", 1000)
-	weekLong := "WEEK" + strings.Repeat("甲", 2000)
+	weekLong := "WEEK" + strings.Repeat("甲", 2050)
 	f2.add(weekLong, "-1", "10", "9.9", "10", "12")
 	f2.setClosedWeekClose(weekLong, "12") // +20%
 	f2.add(dailyLong, "120", "10", "22", "10", "12")
@@ -351,15 +351,45 @@ func TestCheckMergesMultiBranchAlertsInRankOrderAndSplitsWithinLimit(t *testing.
 	if err != nil || len(result.Sent) != 2 || len(f2.messages) != 2 {
 		t.Fatalf("多分支超长应拆分为两条完整消息：sent=%d messages=%d err=%v", len(result.Sent), len(f2.messages), err)
 	}
-	if !strings.Contains(f2.messages[0], "命中条件：24 小时涨幅\n") || !strings.Contains(f2.messages[1], "命中条件：已收盘周线涨幅\n") {
+	if !strings.Contains(f2.messages[0], "（24h 涨幅）") || !strings.Contains(f2.messages[1], "（已收盘周线）") {
 		t.Fatalf("拆分后命中条件丢失：%v", f2.messages)
 	}
 	for i, part := range f2.messages {
-		if len(utf16.Encode([]rune(part))) > 4096 || strings.Count(part, "检查时间：") != 1 {
+		if len(utf16.Encode([]rune(part))) > 4096 || strings.Count(part, "🚀 <b>上涨提醒</b>") != 1 || strings.Count(part, "现价 <code>") != 1 {
 			t.Fatalf("第 %d 条消息超限或拆散合约", i)
 		}
 	}
 	if len(waits) != 1 || waits[0] < time.Second {
 		t.Fatalf("拆分发送应遵守每秒一条限速：waits=%v", waits)
+	}
+}
+
+func TestCheckEscapesHTMLInTelegramNotifications(t *testing.T) {
+	f := newFixture(t)
+	sym := "A<B>&C"
+	f.add(sym, "120", "10", "22", "10", "12")
+	f.failures["/fapi/v1/klines/"+sym] = http.StatusBadRequest
+	start := time.Date(2026, 1, 12, 1, 0, 0, 0, time.UTC)
+	now := start
+	app, err := monitor.New(f.config(), monitor.Options{
+		Now:    func() time.Time { return now },
+		Wait:   func(_ context.Context, d time.Duration) error { now = now.Add(d); return nil },
+		Logger: log.New(io.Discard, "", 0),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := app.Check(context.Background()); err == nil || len(f.messages) != 1 {
+		t.Fatalf("首轮应发送降级提醒并记录局部故障：err=%v messages=%v", err, f.messages)
+	}
+	if !strings.Contains(f.messages[0], "<code>A&lt;B&gt;&amp;C</code>") || strings.Contains(f.messages[0], "<B>") {
+		t.Fatalf("上涨提醒未正确转义 HTML：%s", f.messages[0])
+	}
+	now = start.Add(61 * time.Second)
+	if _, err := app.Check(context.Background()); err == nil || len(f.messages) != 2 {
+		t.Fatalf("超过 1 分钟应发送局部故障通知：err=%v messages=%v", err, f.messages)
+	}
+	if !strings.Contains(f.messages[1], "<code>A&lt;B&gt;&amp;C</code>") || strings.Contains(f.messages[1], "<B>") {
+		t.Fatalf("健康通知未正确转义 HTML：%s", f.messages[1])
 	}
 }

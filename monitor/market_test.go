@@ -106,7 +106,7 @@ func TestMarketRateLimitIsSharedAcrossCandidatesAndRoundsAndRefreshesOnRecovery(
 			if err == nil || len(result.Sent) != 3 || result.Sent[0].Symbol != "GOODUSDT" || result.Sent[0].WeekStatus != monitor.WeekAvailable || result.Sent[1].Symbol != "LIMITEDUSDT" || result.Sent[1].WeekStatus != monitor.WeekFailed || result.Sent[2].Symbol != "LATERUSDT" || result.Sent[2].WeekStatus != monitor.WeekFailed {
 				t.Fatalf("限流前完整候选及已确认 24 小时涨幅达标候选应通知（周线标失败），24 小时涨幅未达标候选不得误报：%+v %v", result, err)
 			}
-			if len(f.messages) != 1 || strings.Contains(f.messages[0], "LOWLATERUSDT") || strings.Count(f.messages[0], "已收盘周线涨幅：获取失败\n周线区间：无\n") != 2 {
+			if len(f.messages) != 1 || strings.Contains(f.messages[0], "LOWLATERUSDT") || strings.Count(f.messages[0], "上周 获取失败 ｜ 现价 ") != 2 {
 				t.Fatalf("限流降级提醒文案不符：%v", f.messages)
 			}
 			if result.MarketStatus != monitor.MarketPartial || len(result.MarketFailures) != 3 || !result.MarketFailures[0].Global || !result.MarketFailures[1].Global || !result.MarketFailures[2].Global {

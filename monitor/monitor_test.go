@@ -87,14 +87,18 @@ func newFixture(t *testing.T) *fixture {
 			json.NewEncoder(w).Encode(weeks)
 		case "/botTEST_SECRET/sendMessage":
 			var body struct {
-				ChatID string `json:"chat_id"`
-				Text   string `json:"text"`
+				ChatID    string `json:"chat_id"`
+				Text      string `json:"text"`
+				ParseMode string `json:"parse_mode"`
 			}
 			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 				t.Error(err)
 			}
 			if body.ChatID != "123456" {
 				t.Errorf("chat_id = %q", body.ChatID)
+			}
+			if body.ParseMode != "HTML" {
+				t.Errorf("parse_mode = %q", body.ParseMode)
 			}
 			f.messages = append(f.messages, body.Text)
 			if f.onTelegram != nil {
@@ -152,10 +156,9 @@ func TestCheckSendsVerifiableRisingAlert(t *testing.T) {
 	if result.Sent[0].MatchReason != monitor.MatchBoth {
 		t.Fatalf("同时满足时命中条件 = %q", result.Sent[0].MatchReason)
 	}
-	for _, want := range []string{"ALPHAUSDT", "命中条件：24 小时涨幅与已收盘周线涨幅\n", "排名：1", "24 小时涨幅：125.5%", "已收盘周线涨幅：400%", "参考起点价：8", "最新成交价：18.04", "2026-01-05T00:00:00Z", "2026-01-11T23:59:59.999Z", "2026-01-12T01:02:03Z"} {
-		if !strings.Contains(f.messages[0], want) {
-			t.Errorf("上涨提醒缺少 %q：%s", want, f.messages[0])
-		}
+	wantMsg := "🚀 <b>上涨提醒</b> · 01-12 01:02\n\n<b>#1</b> <code>ALPHAUSDT</code>（24h + 周线）\n24h <b>+125.50%</b> ｜ 上周 <b>+400.00%</b> ｜ 现价 <code>18.04</code>"
+	if f.messages[0] != wantMsg {
+		t.Errorf("上涨提醒正文不符：\ngot:\n%s\nwant:\n%s", f.messages[0], wantMsg)
 	}
 }
 
@@ -212,8 +215,13 @@ func TestCheckUsesExactDailyAndClosedWeeklyThresholds(t *testing.T) {
 				if result.Sent[0].MatchReason != tc.wantReason {
 					t.Fatalf("命中条件 = %q，期望 %q", result.Sent[0].MatchReason, tc.wantReason)
 				}
-				if !strings.Contains(f.messages[0], "命中条件："+string(tc.wantReason)+"\n") {
-					t.Fatalf("通知缺少命中条件 %q：%s", tc.wantReason, f.messages[0])
+				wantLabel := map[monitor.MatchReason]string{
+					monitor.MatchDaily: "（24h 涨幅）",
+					monitor.MatchWeek:  "（已收盘周线）",
+					monitor.MatchBoth:  "（24h + 周线）",
+				}[tc.wantReason]
+				if !strings.Contains(f.messages[0], wantLabel) {
+					t.Fatalf("通知缺少命中条件标签 %q：%s", wantLabel, f.messages[0])
 				}
 			}
 		})
@@ -455,20 +463,9 @@ func TestCheckTriggersOnDailyGainOnlyAndShowsMatchReason(t *testing.T) {
 	if len(result.Sent) != 1 || len(f.messages) != 1 {
 		t.Fatalf("仅 24 小时涨幅达标应触发上涨提醒：result=%+v messages=%v", result, f.messages)
 	}
-	for _, want := range []string{
-		"上涨提醒\n合约：DAILYUSDT",
-		"命中条件：24 小时涨幅\n",
-		"涨幅排名：1",
-		"24 小时涨幅：125.5%",
-		"已收盘周线涨幅：-10%",
-		"周线区间：2026-01-05T00:00:00Z 至 2026-01-11T23:59:59.999Z",
-		"24 小时参考起点价：8",
-		"最新成交价：18.04",
-		"检查时间：2026-01-12T01:02:03Z",
-	} {
-		if !strings.Contains(f.messages[0], want) {
-			t.Errorf("上涨提醒缺少 %q：%s", want, f.messages[0])
-		}
+	wantMsg := "🚀 <b>上涨提醒</b> · 01-12 01:02\n\n<b>#1</b> <code>DAILYUSDT</code>（24h 涨幅）\n24h <b>+125.50%</b> ｜ 上周 -10.00% ｜ 现价 <code>18.04</code>"
+	if f.messages[0] != wantMsg {
+		t.Errorf("仅 24 小时涨幅达标提醒正文不符：\ngot:\n%s\nwant:\n%s", f.messages[0], wantMsg)
 	}
 }
 
@@ -507,8 +504,9 @@ func TestCheckTriggersOnClosedWeeklyGainOnlyIncludingLowAndNegativeDaily(t *test
 	}
 	msg := f.messages[0]
 	for _, want := range []string{
-		"合约：LOWDAYUSDT\n命中条件：已收盘周线涨幅\n涨幅排名：2\n24 小时涨幅：5.5%\n已收盘周线涨幅：25%",
-		"合约：NEGDAYUSDT\n命中条件：已收盘周线涨幅\n涨幅排名：4\n24 小时涨幅：-3.25%\n已收盘周线涨幅：20%",
+		"🚀 <b>上涨提醒</b> · 01-12 01:02",
+		"<b>#2</b> <code>LOWDAYUSDT</code>（已收盘周线）\n24h +5.50% ｜ 上周 <b>+25.00%</b> ｜ 现价 <code>10.55</code>",
+		"<b>#4</b> <code>NEGDAYUSDT</code>（已收盘周线）\n24h -3.25% ｜ 上周 <b>+20.00%</b> ｜ 现价 <code>9.675</code>",
 	} {
 		if !strings.Contains(msg, want) {
 			t.Errorf("通知正文缺少 %q：%s", want, msg)
@@ -558,20 +556,9 @@ func TestCheckHandlesMissingClosedWeekByDailyMatch(t *testing.T) {
 			if sent.Symbol != "NEWDAILYUSDT" || sent.MatchReason != monitor.MatchDaily || sent.WeekStatus != monitor.WeekMissing {
 				t.Fatalf("降级提醒元数据不正确：%+v", sent)
 			}
-			for _, want := range []string{
-				"上涨提醒\n合约：NEWDAILYUSDT",
-				"命中条件：24 小时涨幅\n",
-				"涨幅排名：1\n",
-				"24 小时涨幅：125.5%\n",
-				"已收盘周线涨幅：无已收盘周线\n",
-				"周线区间：无\n",
-				"24 小时参考起点价：8\n",
-				"最新成交价：18.04\n",
-				"检查时间：2026-01-12T01:02:03Z",
-			} {
-				if !strings.Contains(f.messages[0], want) {
-					t.Errorf("无已收盘周线降级提醒缺少 %q：%s", want, f.messages[0])
-				}
+			wantMsg := "🚀 <b>上涨提醒</b> · 01-12 01:02\n\n<b>#1</b> <code>NEWDAILYUSDT</code>（24h 涨幅）\n24h <b>+125.50%</b> ｜ 上周 无已收盘周线 ｜ 现价 <code>18.04</code>"
+			if f.messages[0] != wantMsg {
+				t.Errorf("无已收盘周线降级提醒正文不符：\ngot:\n%s\nwant:\n%s", f.messages[0], wantMsg)
 			}
 			if strings.Contains(f.messages[0], "NEWLOWUSDT") {
 				t.Errorf("24 小时涨幅未达标且无已收盘周线的合约不应触发提醒：%s", f.messages[0])
@@ -641,20 +628,9 @@ func TestCheckDegradesDailyMatchedAlertOnWeeklyFailure(t *testing.T) {
 			if sent.Symbol != "ALPHAUSDT" || sent.MatchReason != monitor.MatchDaily || sent.WeekStatus != monitor.WeekFailed {
 				t.Fatalf("降级提醒元数据不正确：%+v", sent)
 			}
-			for _, want := range []string{
-				"上涨提醒\n合约：ALPHAUSDT",
-				"命中条件：24 小时涨幅\n",
-				"涨幅排名：1\n",
-				"24 小时涨幅：201%\n",
-				"已收盘周线涨幅：获取失败\n",
-				"周线区间：无\n",
-				"24 小时参考起点价：10\n",
-				"最新成交价：30.1\n",
-				"检查时间：2026-01-12T01:02:03Z",
-			} {
-				if !strings.Contains(f.messages[0], want) {
-					t.Errorf("周线失败降级提醒缺少 %q：%s", want, f.messages[0])
-				}
+			wantMsg := "🚀 <b>上涨提醒</b> · 01-12 01:02\n\n<b>#1</b> <code>ALPHAUSDT</code>（24h 涨幅）\n24h <b>+201.00%</b> ｜ 上周 获取失败 ｜ 现价 <code>30.1</code>"
+			if f.messages[0] != wantMsg {
+				t.Errorf("周线失败降级提醒正文不符：\ngot:\n%s\nwant:\n%s", f.messages[0], wantMsg)
 			}
 		})
 	}

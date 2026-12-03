@@ -312,8 +312,8 @@ func TestRunCanStopWhileWaitingForNextInterval(t *testing.T) {
 
 func TestCheckPartialNotificationSuccessPersistsOnlyConfirmedContracts(t *testing.T) {
 	f := newFixture(t)
-	alpha := "ALPHA" + strings.Repeat("甲", 1900)
-	beta := "BETA" + strings.Repeat("乙", 1900)
+	alpha := "ALPHA" + strings.Repeat("甲", 2050)
+	beta := "BETA" + strings.Repeat("乙", 2050)
 	f.add(alpha, "201", "10", "30.1", "10", "12")
 	f.add(beta, "150", "10", "25", "10", "12")
 	sends := 0

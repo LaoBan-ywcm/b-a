@@ -78,7 +78,7 @@ func TestCheckTracksPartialScopeAcrossGlobalFailureWithoutChangingCooldown(t *te
 	}
 	now = start.Add(61 * time.Second)
 	app.Check(context.Background())
-	if len(f.messages) != 2 || !strings.Contains(f.messages[1], "行情故障") || !strings.Contains(f.messages[1], "局部合约 FAILEDUSDT") || strings.Contains(f.messages[1], "GOODUSDT") {
+	if len(f.messages) != 2 || !strings.Contains(f.messages[1], "行情故障") || !strings.Contains(f.messages[1], "局部合约 <code>FAILEDUSDT</code>") || strings.Contains(f.messages[1], "GOODUSDT") {
 		t.Fatalf("局部范围必须准确：%v", f.messages)
 	}
 	f.failures["/fapi/v1/exchangeInfo"] = 400
@@ -149,7 +149,7 @@ func TestCheckReportsTelegramRecoveryWithoutSignalsOrReplayingOldAlerts(t *testi
 	f.telegramResponse = `{"ok":true}`
 	now = now.Add(time.Minute)
 	result, err = app.Check(context.Background())
-	if err != nil || len(result.Sent) != 0 || len(f.messages) != 3 || !strings.Contains(f.messages[2], "Telegram 通知恢复") || strings.Contains(f.messages[2], "上涨提醒\n合约") {
+	if err != nil || len(result.Sent) != 0 || len(f.messages) != 3 || !strings.Contains(f.messages[2], "Telegram 通知恢复") || strings.Contains(f.messages[2], "上涨提醒") {
 		t.Fatalf("无信号时也应恢复汇报且不重放旧行情：%+v %v messages=%v", result, err, f.messages)
 	}
 	if !strings.Contains(logs.String(), "Telegram 通知恢复") {
@@ -361,8 +361,9 @@ func TestCheckDailyMatchedWeeklyFailureNotifiesPartialHealthAndRecovery(t *testi
 	if err == nil || result.MarketStatus != monitor.MarketPartial || len(result.Sent) != 1 || result.Sent[0].WeekStatus != monitor.WeekFailed || len(f.messages) != 1 {
 		t.Fatalf("首轮应发送降级上涨提醒并记录局部故障：result=%+v err=%v messages=%v", result, err, f.messages)
 	}
-	if !strings.Contains(f.messages[0], "命中条件：24 小时涨幅\n") || !strings.Contains(f.messages[0], "已收盘周线涨幅：获取失败\n") || !strings.Contains(f.messages[0], "周线区间：无\n") {
-		t.Fatalf("降级上涨提醒正文不符：%s", f.messages[0])
+	wantAlert := "🚀 <b>上涨提醒</b> · 01-12 01:00\n\n<b>#1</b> <code>DAILYFAILUSDT</code>（24h 涨幅）\n24h <b>+201.00%</b> ｜ 上周 获取失败 ｜ 现价 <code>30.1</code>"
+	if f.messages[0] != wantAlert {
+		t.Fatalf("降级上涨提醒正文不符：\ngot:\n%s\nwant:\n%s", f.messages[0], wantAlert)
 	}
 
 	// 第 2 轮（t=60s）：恰好满 1 分钟不发送行情故障通知，上涨提醒处于冷却期。
@@ -376,7 +377,7 @@ func TestCheckDailyMatchedWeeklyFailureNotifiesPartialHealthAndRecovery(t *testi
 	if _, err := app.Check(context.Background()); err == nil || len(f.messages) != 2 {
 		t.Fatalf("超过 1 分钟应发送一次局部行情故障通知：err=%v messages=%v", err, f.messages)
 	}
-	if !strings.Contains(f.messages[1], "行情故障") || !strings.Contains(f.messages[1], "局部合约 DAILYFAILUSDT") {
+	if !strings.Contains(f.messages[1], "行情故障") || !strings.Contains(f.messages[1], "局部合约 <code>DAILYFAILUSDT</code>") || !strings.Contains(f.messages[1], "01-12 01:00:00 起") || !strings.Contains(f.messages[1], "检查时间：01-12 01:01:01") {
 		t.Fatalf("局部行情故障通知内容不符：%s", f.messages[1])
 	}
 
@@ -392,7 +393,7 @@ func TestCheckDailyMatchedWeeklyFailureNotifiesPartialHealthAndRecovery(t *testi
 	if result, err := app.Check(context.Background()); err != nil || result.MarketStatus != monitor.MarketComplete || len(f.messages) != 3 {
 		t.Fatalf("周线恢复后应发送一次恢复通知：result=%+v err=%v messages=%v", result, err, f.messages)
 	}
-	if !strings.Contains(f.messages[2], "行情恢复") || !strings.Contains(f.messages[2], "局部合约 DAILYFAILUSDT") {
+	if !strings.Contains(f.messages[2], "行情恢复") || !strings.Contains(f.messages[2], "局部合约 <code>DAILYFAILUSDT</code>") {
 		t.Fatalf("局部行情恢复通知内容不符：%s", f.messages[2])
 	}
 
