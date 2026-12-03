@@ -167,7 +167,7 @@ func TestCheckPreservesLongTelegramLimitAcrossRoundsAndRechecksMarket(t *testing
 	}
 	now = start.Add(2 * time.Minute)
 	f.tickers[0]["priceChangePercent"] = "90"
-	f.weeks["ALPHAUSDT"][1][4] = "11"
+	f.setClosedWeekClose("ALPHAUSDT", "11")
 	result, err := app.Check(context.Background())
 	if err != nil || len(result.Sent) != 0 || attempts != 2 {
 		t.Fatalf("恢复后必须重新筛选，无效旧信号不得补发：%+v %v", result, err)
@@ -311,11 +311,11 @@ func TestCheckMergesMultiBranchAlertsInRankOrderAndSplitsWithinLimit(t *testing.
 	f := newFixture(t)
 	// 故意乱序添加，验证按 24 小时涨幅排名合并且各分支命中条件准确。
 	f.add("WEEKUSDT", "-2.5", "10", "9.75", "10", "12")
-	f.weeks["WEEKUSDT"][1][4] = "13" // +30%
+	f.setClosedWeekClose("WEEKUSDT", "13") // +30%
 	f.add("DAILYUSDT", "210", "10", "31", "10", "12")
-	f.weeks["DAILYUSDT"][1][4] = "11" // +10%
+	f.setClosedWeekClose("DAILYUSDT", "11") // +10%
 	f.add("BOTHUSDT", "150", "10", "25", "10", "12")
-	f.weeks["BOTHUSDT"][1][4] = "14" // +40%
+	f.setClosedWeekClose("BOTHUSDT", "14") // +40%
 
 	result, err := f.check(t, f.config())
 	if err != nil || len(result.Sent) != 3 || len(f.messages) != 1 {
@@ -334,9 +334,9 @@ func TestCheckMergesMultiBranchAlertsInRankOrderAndSplitsWithinLimit(t *testing.
 	dailyLong := "DAILY" + strings.Repeat("🚀", 1000)
 	weekLong := "WEEK" + strings.Repeat("甲", 2000)
 	f2.add(weekLong, "-1", "10", "9.9", "10", "12")
-	f2.weeks[weekLong][1][4] = "12" // +20%
+	f2.setClosedWeekClose(weekLong, "12") // +20%
 	f2.add(dailyLong, "120", "10", "22", "10", "12")
-	f2.weeks[dailyLong][1][4] = "9" // -10%
+	f2.setClosedWeekClose(dailyLong, "9") // -10%
 	now := time.Date(2026, 1, 12, 1, 0, 0, 0, time.UTC)
 	var waits []time.Duration
 	app, err := monitor.New(f2.config(), monitor.Options{Now: func() time.Time { return now }, Logger: log.New(io.Discard, "", 0), Wait: func(_ context.Context, d time.Duration) error {

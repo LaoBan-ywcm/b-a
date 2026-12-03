@@ -354,9 +354,9 @@ func TestCheckSharesUnifiedCooldownAcrossTriggerBranchesAndV1State(t *testing.T)
 		t.Fatal(err)
 	}
 	f.add("ALPHAUSDT", "150", "10", "25", "10", "12")
-	f.weeks["ALPHAUSDT"][1][4] = "11" // 首轮仅 24 小时涨幅达标
+	f.setClosedWeekClose("ALPHAUSDT", "11") // 首轮仅 24 小时涨幅达标
 	f.add("PREUSDT", "10", "10", "11", "10", "12")
-	f.weeks["PREUSDT"][1][4] = "13" // 仅已收盘周线涨幅达标
+	f.setClosedWeekClose("PREUSDT", "13") // 仅已收盘周线涨幅达标
 
 	now := time.Date(2026, 1, 12, 1, 0, 0, 0, time.UTC)
 	opts := monitor.Options{Now: func() time.Time { return now }, Logger: log.New(io.Discard, "", 0)}
@@ -365,7 +365,7 @@ func TestCheckSharesUnifiedCooldownAcrossTriggerBranchesAndV1State(t *testing.T)
 		t.Fatal(err)
 	}
 
-	// 01:00:00Z：ALPHA 仅日涨发送；PRE 受既有 v1 状态冷却（仅过 5 分钟）抑制。
+	// 01:00:00Z：ALPHA 仅 24 小时涨幅达标发送；PRE 受既有 v1 状态冷却（仅过 5 分钟）抑制。
 	result, err := app.Check(context.Background())
 	if err != nil || len(result.Alerts) != 2 || len(result.Sent) != 1 || result.Sent[0].Symbol != "ALPHAUSDT" || result.Sent[0].MatchReason != monitor.MatchDaily {
 		t.Fatalf("首轮应仅发送 ALPHA 且兼容 v1 冷却：%+v %v", result, err)
@@ -374,7 +374,7 @@ func TestCheckSharesUnifiedCooldownAcrossTriggerBranchesAndV1State(t *testing.T)
 	// 01:05:00Z：ALPHA 切换为仅周线达标，仍应受统一 10 分钟冷却抑制；PRE 满 10 分钟到期发送。
 	now = now.Add(5 * time.Minute)
 	f.tickers[0]["priceChangePercent"] = "-2"
-	f.weeks["ALPHAUSDT"][1][4] = "15"
+	f.setClosedWeekClose("ALPHAUSDT", "15")
 	result, err = app.Check(context.Background())
 	if err != nil || len(result.Sent) != 1 || result.Sent[0].Symbol != "PREUSDT" || result.Sent[0].MatchReason != monitor.MatchWeek {
 		t.Fatalf("不同触发分支应共用同一冷却期，PRE 到期后应发送：%+v %v", result, err)

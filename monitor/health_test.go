@@ -74,7 +74,7 @@ func TestCheckTracksPartialScopeAcrossGlobalFailureWithoutChangingCooldown(t *te
 	}
 	result, err := app.Check(context.Background())
 	if err == nil || len(result.Sent) != 2 || result.Sent[0].Symbol != "FAILEDUSDT" || result.Sent[0].WeekStatus != monitor.WeekFailed || result.Sent[1].Symbol != "GOODUSDT" {
-		t.Fatalf("24 小时达标合约应降级通知，健康合约应正常通知：%+v %v", result, err)
+		t.Fatalf("24 小时涨幅达标合约应降级通知，健康合约应正常通知：%+v %v", result, err)
 	}
 	now = start.Add(61 * time.Second)
 	app.Check(context.Background())
@@ -100,7 +100,7 @@ func TestCheckTracksPartialScopeAcrossGlobalFailureWithoutChangingCooldown(t *te
 	}
 	f.failures["/fapi/v1/klines/FAILEDUSDT"] = 0
 	f.tickers[0]["priceChangePercent"] = "50"
-	f.weeks["FAILEDUSDT"][1][4] = "11"
+	f.setClosedWeekClose("FAILEDUSDT", "11")
 	now = start.Add(304 * time.Second)
 	app.Check(context.Background())
 	if len(f.messages) != 5 || !strings.Contains(f.messages[4], "行情恢复") || !strings.Contains(f.messages[4], "FAILEDUSDT") || !strings.Contains(f.messages[4], "不再需要检查") {
@@ -140,7 +140,7 @@ func TestCheckReportsTelegramRecoveryWithoutSignalsOrReplayingOldAlerts(t *testi
 	}
 	// 上涨条件消失后，仍须主动检查通知链路是否恢复，不能依赖下一次上涨信号。
 	f.tickers[0]["priceChangePercent"] = "10"
-	f.weeks["ALPHAUSDT"][1][4] = "11"
+	f.setClosedWeekClose("ALPHAUSDT", "11")
 	now = now.Add(time.Minute)
 	result, err = app.Check(context.Background())
 	if err == nil || len(f.messages) != 2 || result.MarketStatus != monitor.MarketComplete {
@@ -185,7 +185,7 @@ func TestCheckReportsDelayedRecoveryAsPastWhenSameScopeFailsAgain(t *testing.T) 
 	f.telegramResponse = `{"ok":false,"error_code":401}`
 	f.failures["/fapi/v1/klines/ALPHAUSDT"] = 0
 	f.tickers[0]["priceChangePercent"] = "10"
-	f.weeks["ALPHAUSDT"][1][4] = "11"
+	f.setClosedWeekClose("ALPHAUSDT", "11")
 	now = now.Add(61 * time.Second)
 	app.Check(context.Background())
 	if len(f.messages) != 2 {
@@ -239,7 +239,7 @@ func TestCheckBoundsCombinedHealthMessagesAndSharesAlertRateLimit(t *testing.T) 
 	for _, tick := range f.tickers[:15] {
 		tick["priceChangePercent"] = "10"
 		f.failures["/fapi/v1/klines/"+tick["symbol"]] = 0
-		f.weeks[tick["symbol"]][1][4] = "11"
+		f.setClosedWeekClose(tick["symbol"], "11")
 	}
 	f.add("GOODUSDT", "201", "1", "3.01", "10", "12")
 	now = now.Add(61 * time.Second)
@@ -281,7 +281,7 @@ func TestRunSimulatesStartupFilteringAlertsCooldownFailureRecoveryAndRestart(t *
 	f := newFixture(t)
 	f.add("ALPHAUSDT", "201", "1", "3.01", "10", "12")
 	f.add("BETAUSDT", "100", "1", "2", "10", "12")
-	f.weeks["BETAUSDT"][1][4] = "11"
+	f.setClosedWeekClose("BETAUSDT", "11")
 	start := time.Date(2026, 1, 12, 1, 0, 0, 0, time.UTC)
 	now := start
 	ctx, cancel := context.WithCancel(context.Background())
@@ -356,7 +356,7 @@ func TestCheckDailyMatchedWeeklyFailureNotifiesPartialHealthAndRecovery(t *testi
 		t.Fatal(err)
 	}
 
-	// 第 1 轮（t=0）：24 小时达标但周线失败，仍发出降级上涨提醒并开始局部故障计时。
+	// 第 1 轮（t=0）：24 小时涨幅达标但周线失败，仍发出降级上涨提醒并开始局部故障计时。
 	result, err := app.Check(context.Background())
 	if err == nil || result.MarketStatus != monitor.MarketPartial || len(result.Sent) != 1 || result.Sent[0].WeekStatus != monitor.WeekFailed || len(f.messages) != 1 {
 		t.Fatalf("首轮应发送降级上涨提醒并记录局部故障：result=%+v err=%v messages=%v", result, err, f.messages)

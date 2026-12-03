@@ -198,6 +198,101 @@ func (cfg Config) Validate() error {
 type symbolInfo struct{ Symbol, Status, ContractType, QuoteAsset, MarginAsset string }
 type ticker struct{ Symbol, PriceChangePercent, OpenPrice, LastPrice string }
 
+type candidate struct {
+	rank         int
+	ticker       ticker
+	dailyMatched bool
+}
+
+type closedWeek struct {
+	change    *big.Rat
+	openTime  time.Time
+	closeTime time.Time
+}
+
+func newAlert(c candidate, checkedAt time.Time, reason MatchReason, weekStatus WeekStatus, week *closedWeek) Alert {
+	alert := Alert{
+		Symbol:         c.ticker.Symbol,
+		Rank:           c.rank,
+		MatchReason:    reason,
+		WeekStatus:     weekStatus,
+		Change24h:      c.ticker.PriceChangePercent,
+		ReferencePrice: c.ticker.OpenPrice,
+		LastPrice:      c.ticker.LastPrice,
+		CheckedAt:      checkedAt,
+	}
+	if week != nil {
+		alert.WeekChange = decimalText(week.change)
+		alert.WeekOpenTime = week.openTime
+		alert.WeekCloseTime = week.closeTime
+	}
+	return alert
+}
+
+// parseClosedWeek 从周线原始行中选出最近一根已收盘周线并计算涨幅。
+// 返回 (nil, nil) 表示响应结构有效但尚无已收盘周线；返回 error 表示快照缺失或结构/价格损坏。
+func parseClosedWeek(rows [][]json.RawMessage, serverTime int64) (*closedWeek, error) {
+	if rows == nil {
+		return nil, fmt.Errorf("周线快照缺失或无效")
+	}
+	var selected []json.RawMessage
+	var latest int64 = -1
+	var selectedClose int64
+	// 不依赖响应数组顺序或自行推算周边界；收盘毫秒等于交易所时间时仍未结束。
+	// 若时间结构损坏，整份周线快照不可确认，不能退回旧周线制造错误提醒。
+	for _, row := range rows {
+		if len(row) < 7 {
+			return nil, fmt.Errorf("周线时间或结构无效")
+		}
+		var openTime, closeTime int64
+		if json.Unmarshal(row[0], &openTime) != nil || json.Unmarshal(row[6], &closeTime) != nil || openTime < 0 || closeTime < openTime {
+			return nil, fmt.Errorf("周线时间或结构无效")
+		}
+		if closeTime < serverTime && openTime > latest {
+			selected = row
+			latest = openTime
+			selectedClose = closeTime
+		}
+	}
+	if selected == nil {
+		return nil, nil
+	}
+	var open, close string
+	json.Unmarshal(selected[1], &open)
+	json.Unmarshal(selected[4], &close)
+	openPrice, ok := decimal(open)
+	if !ok || openPrice.Sign() <= 0 {
+		return nil, fmt.Errorf("周线开盘价缺失、无效或非正")
+	}
+	closePrice, ok := decimal(close)
+	if !ok || closePrice.Sign() <= 0 {
+		return nil, fmt.Errorf("周线收盘价缺失、无效或非正")
+	}
+	change := new(big.Rat).Mul(new(big.Rat).Sub(new(big.Rat).Quo(closePrice, openPrice), big.NewRat(1, 1)), big.NewRat(100, 1))
+	return &closedWeek{
+		change:    change,
+		openTime:  time.UnixMilli(latest).UTC(),
+		closeTime: time.UnixMilli(selectedClose).UTC(),
+	}, nil
+}
+
+func (m *Monitor) fetchClosedWeek(ctx context.Context, budget time.Duration, symbol string, serverTime int64) (*closedWeek, error) {
+	requestCtx, cancel := context.WithTimeout(ctx, budget)
+	var rows [][]json.RawMessage
+	endpoint := m.config.BinanceBaseURL + "/fapi/v1/klines?interval=1w&limit=3&symbol=" + url.QueryEscape(symbol)
+	err := m.marketRequest(requestCtx, endpoint, &rows)
+	cancel()
+	if err != nil {
+		return nil, err
+	}
+	return parseClosedWeek(rows, serverTime)
+}
+
+func (m *Monitor) inCooldown(symbol string) bool {
+	last, ok := m.lastSent[symbol]
+	return ok && m.now().Sub(last) < m.config.Cooldown
+}
+
 // Check 执行一轮检查，每次重新读取合约范围和行情；仅已确认成功的通知进入按合约计算的冷却。
 // 单个周线请求失败不能阻止其他完整候选，全部失败最终使用 errors.Join 汇总。
 func (m *Monitor) Check(ctx context.Context) (result Result, err error) {
@@ -284,11 +379,6 @@ func (m *Monitor) Check(ctx context.Context) (result Result, err error) {
 	result.MarketStatus = MarketComplete
 	var failures []error
 	var pending []Alert
-	type candidate struct {
-		rank         int
-		ticker       ticker
-		dailyMatched bool
-	}
 	dayThreshold, _ := new(big.Rat).SetString(m.config.DayThreshold)
 	weekThreshold, _ := new(big.Rat).SetString(m.config.WeekThreshold)
 	var candidates []candidate
@@ -303,22 +393,6 @@ func (m *Monitor) Check(ctx context.Context) (result Result, err error) {
 		daily, _ := new(big.Rat).SetString(ticker.PriceChangePercent)
 		candidates = append(candidates, candidate{rank: i + 1, ticker: ticker, dailyMatched: daily.Cmp(dayThreshold) > 0})
 	}
-	appendAlert := func(alert Alert) {
-		result.Alerts = append(result.Alerts, alert)
-		if last, ok := m.lastSent[alert.Symbol]; ok && m.now().Sub(last) < m.config.Cooldown {
-			return
-		}
-		pending = append(pending, alert)
-	}
-	degradedAlert := func(c candidate, status WeekStatus) Alert {
-		return Alert{Symbol: c.ticker.Symbol, Rank: c.rank, MatchReason: MatchDaily, WeekStatus: status, Change24h: c.ticker.PriceChangePercent, ReferencePrice: c.ticker.OpenPrice, LastPrice: c.ticker.LastPrice, CheckedAt: result.CheckedAt}
-	}
-	failWeek := func(c candidate, err error) {
-		failures = append(failures, m.marketFailure(&result, "klines", c.ticker.Symbol, err, false))
-		if c.dailyMatched && ctx.Err() == nil {
-			appendAlert(degradedAlert(c, WeekFailed))
-		}
-	}
 	// 周线只使用剩余信号有效期的一半，为排序合并、发送和限速保留另一半。
 	// 按剩余候选均分剩余预算；慢候选只能耗尽自己的份额，后排健康合约仍有请求机会。
 	// 不主动等待合并：所有候选完成（或耗尽份额）后立即发送，不延长原有信号 TTL。
@@ -326,76 +400,37 @@ func (m *Monitor) Check(ctx context.Context) (result Result, err error) {
 	wallStarted := time.Now()
 	collectionBudget := max(time.Duration(0), result.CheckedAt.Add(min(m.config.CheckInterval, time.Minute)).Sub(collectionStarted)/2)
 	for i, candidate := range candidates {
-		ticker := candidate.ticker
 		// 注入时钟控制逻辑有效期，真实经过时间约束实际 HTTP；两者任一推进都消耗预算。
 		elapsed := max(m.now().Sub(collectionStarted), time.Since(wallStarted))
 		budget := max(time.Duration(0), collectionBudget-elapsed) / time.Duration(len(candidates)-i)
-		requestCtx, cancel := context.WithTimeout(ctx, budget)
-		var rows [][]json.RawMessage
-		endpoint := m.config.BinanceBaseURL + "/fapi/v1/klines?interval=1w&limit=3&symbol=" + url.QueryEscape(ticker.Symbol)
-		requestErr := m.marketRequest(requestCtx, endpoint, &rows)
-		cancel()
-		if err := requestErr; err != nil {
-			failWeek(candidate, err)
-			continue
-		}
-		if rows == nil {
-			failWeek(candidate, fmt.Errorf("周线快照缺失或无效"))
-			continue
-		}
-		var selected []json.RawMessage
-		var latest int64 = -1
-		malformed := false
-		// 不依赖响应数组顺序或自行推算周边界；收盘毫秒等于交易所时间时仍未结束。
-		// 若时间结构损坏，整份周线快照不可确认，不能退回旧周线制造错误提醒。
-		for _, row := range rows {
-			if len(row) < 7 {
-				malformed = true
-				break
+		week, err := m.fetchClosedWeek(ctx, budget, candidate.ticker.Symbol, server.ServerTime)
+
+		var alert Alert
+		switch {
+		case err != nil:
+			failures = append(failures, m.marketFailure(&result, "klines", candidate.ticker.Symbol, err, false))
+			if !candidate.dailyMatched || ctx.Err() != nil {
+				continue
 			}
-			var openTime, closeTime int64
-			if json.Unmarshal(row[0], &openTime) != nil || json.Unmarshal(row[6], &closeTime) != nil || openTime < 0 || closeTime < openTime {
-				malformed = true
-				break
+			alert = newAlert(candidate, result.CheckedAt, MatchDaily, WeekFailed, nil)
+		case week == nil:
+			m.diagnose(&result, candidate.ticker.Symbol, "没有已收盘周线")
+			if !candidate.dailyMatched {
+				continue
 			}
-			if closeTime < server.ServerTime && openTime > latest {
-				selected = row
-				latest = openTime
+			alert = newAlert(candidate, result.CheckedAt, MatchDaily, WeekMissing, nil)
+		default:
+			// 阈值比较始终使用精确有理数；仅展示时舍入，避免浮点误差改变 100%/20% 边界。
+			weekMatched := week.change.Cmp(weekThreshold) >= 0
+			if !candidate.dailyMatched && !weekMatched {
+				continue
 			}
+			alert = newAlert(candidate, result.CheckedAt, matchReason(candidate.dailyMatched, weekMatched), WeekAvailable, week)
 		}
-		if malformed {
-			failWeek(candidate, fmt.Errorf("周线时间或结构无效"))
-			continue
+		result.Alerts = append(result.Alerts, alert)
+		if !m.inCooldown(alert.Symbol) {
+			pending = append(pending, alert)
 		}
-		if selected == nil {
-			m.diagnose(&result, ticker.Symbol, "没有已收盘周线")
-			if candidate.dailyMatched {
-				appendAlert(degradedAlert(candidate, WeekMissing))
-			}
-			continue
-		}
-		var open, close string
-		var closeTime int64
-		json.Unmarshal(selected[1], &open)
-		json.Unmarshal(selected[4], &close)
-		json.Unmarshal(selected[6], &closeTime)
-		openPrice, ok := decimal(open)
-		if !ok || openPrice.Sign() <= 0 {
-			failWeek(candidate, fmt.Errorf("周线开盘价缺失、无效或非正"))
-			continue
-		}
-		closePrice, ok := decimal(close)
-		if !ok || closePrice.Sign() <= 0 {
-			failWeek(candidate, fmt.Errorf("周线收盘价缺失、无效或非正"))
-			continue
-		}
-		change := new(big.Rat).Mul(new(big.Rat).Sub(new(big.Rat).Quo(closePrice, openPrice), big.NewRat(1, 1)), big.NewRat(100, 1))
-		// 阈值比较始终使用精确有理数；仅展示时舍入，避免浮点误差改变 100%/20% 边界。
-		weekMatched := change.Cmp(weekThreshold) >= 0
-		if !candidate.dailyMatched && !weekMatched {
-			continue
-		}
-		appendAlert(Alert{Symbol: ticker.Symbol, Rank: candidate.rank, MatchReason: matchReason(candidate.dailyMatched, weekMatched), WeekStatus: WeekAvailable, Change24h: ticker.PriceChangePercent, WeekChange: decimalText(change), WeekOpenTime: time.UnixMilli(latest).UTC(), WeekCloseTime: time.UnixMilli(closeTime).UTC(), ReferencePrice: ticker.OpenPrice, LastPrice: ticker.LastPrice, CheckedAt: result.CheckedAt})
 	}
 	if len(pending) > 0 {
 		if err := m.deliverAlerts(ctx, &result, pending); err != nil {
