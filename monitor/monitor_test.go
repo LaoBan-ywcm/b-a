@@ -226,11 +226,14 @@ func TestCheckSkipsInvalidMarketDataWithDiagnostics(t *testing.T) {
 		{"zero_reference", func(f *fixture) { f.tickers[0]["openPrice"] = "0" }},
 		{"negative_last", func(f *fixture) { f.tickers[0]["lastPrice"] = "-1" }},
 		{"missing_last", func(f *fixture) { delete(f.tickers[0], "lastPrice") }},
-		{"invalid_week_open", func(f *fixture) { f.weeks["ALPHAUSDT"][1][1] = "oops" }},
-		{"zero_week_close", func(f *fixture) { f.weeks["ALPHAUSDT"][1][4] = "0" }},
-		{"no_closed_week", func(f *fixture) { f.weeks["ALPHAUSDT"] = f.weeks["ALPHAUSDT"][2:] }},
-		{"no_week", func(f *fixture) { f.weeks["ALPHAUSDT"] = nil }},
-		{"malformed_week", func(f *fixture) { f.weeks["ALPHAUSDT"] = [][]any{{1767571200000, "10"}} }},
+		{"invalid_week_open", func(f *fixture) { f.tickers[0]["priceChangePercent"] = "50"; f.weeks["ALPHAUSDT"][1][1] = "oops" }},
+		{"zero_week_close", func(f *fixture) { f.tickers[0]["priceChangePercent"] = "50"; f.weeks["ALPHAUSDT"][1][4] = "0" }},
+		{"no_closed_week", func(f *fixture) { f.tickers[0]["priceChangePercent"] = "50"; f.weeks["ALPHAUSDT"] = f.weeks["ALPHAUSDT"][2:] }},
+		{"no_week", func(f *fixture) { f.tickers[0]["priceChangePercent"] = "50"; f.weeks["ALPHAUSDT"] = nil }},
+		{"malformed_week", func(f *fixture) {
+			f.tickers[0]["priceChangePercent"] = "50"
+			f.weeks["ALPHAUSDT"] = [][]any{{1767571200000, "10"}}
+		}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -264,15 +267,17 @@ func TestCheckReportsPartialMarketFailureAndStillNotifiesOtherContracts(t *testi
 	f := newFixture(t)
 	f.add("FAILEDUSDT", "300", "1", "4", "10", "12")
 	f.add("GOODUSDT", "200", "1", "3", "10", "12")
+	f.add("LOWFAILUSDT", "50", "1", "1.5", "10", "12")
 	f.failures["/fapi/v1/klines/FAILEDUSDT"] = http.StatusServiceUnavailable
+	f.failures["/fapi/v1/klines/LOWFAILUSDT"] = http.StatusServiceUnavailable
 	result, err := f.check(t, f.config())
-	if err == nil || !strings.Contains(err.Error(), "FAILEDUSDT") {
+	if err == nil || !strings.Contains(err.Error(), "FAILEDUSDT") || !strings.Contains(err.Error(), "LOWFAILUSDT") {
 		t.Fatalf("应报告候选周线请求失败：%v", err)
 	}
-	if len(result.Sent) != 1 || result.Sent[0].Symbol != "GOODUSDT" {
-		t.Fatalf("完整候选应继续检查：%+v", result)
+	if len(result.Sent) != 2 || result.Sent[0].Symbol != "FAILEDUSDT" || result.Sent[0].WeekStatus != monitor.WeekFailed || result.Sent[1].Symbol != "GOODUSDT" || result.Sent[1].WeekStatus != monitor.WeekAvailable {
+		t.Fatalf("仅 24 小时达标失败合约应降级通知、健康合约应完整通知、低日涨失败合约不误报：%+v", result)
 	}
-	if len(result.Diagnostics) == 0 {
+	if len(result.Diagnostics) < 2 {
 		t.Fatalf("缺少失败诊断：%+v", result)
 	}
 }
@@ -508,5 +513,144 @@ func TestCheckTriggersOnClosedWeeklyGainOnlyIncludingLowAndNegativeDaily(t *test
 		if strings.Contains(msg, forbidden) {
 			t.Errorf("不应通知 %s：%s", forbidden, msg)
 		}
+	}
+}
+
+func TestCheckHandlesMissingClosedWeekByDailyMatch(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		clearWeek func(*fixture, string)
+	}{
+		{"only_unclosed_week", func(f *fixture, symbol string) { f.weeks[symbol] = f.weeks[symbol][2:] }},
+		{"empty_weeks", func(f *fixture, symbol string) { f.weeks[symbol] = nil }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t)
+			f.add("NEWDAILYUSDT", "125.5", "8", "18.04", "10", "12")
+			f.add("NEWLOWUSDT", "50", "10", "15", "10", "12")
+			tc.clearWeek(f, "NEWDAILYUSDT")
+			tc.clearWeek(f, "NEWLOWUSDT")
+
+			var logs strings.Builder
+			app, err := monitor.New(f.config(), monitor.Options{
+				Now:    func() time.Time { return time.Date(2026, 1, 12, 1, 2, 3, 0, time.UTC) },
+				Logger: log.New(&logs, "", 0),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			result, err := app.Check(context.Background())
+			if err != nil {
+				t.Fatalf("无已收盘周线不应计为行情故障：%v", err)
+			}
+			if result.MarketStatus != monitor.MarketComplete || len(result.MarketFailures) != 0 {
+				t.Fatalf("无已收盘周线应保持行情完整且无故障：%+v", result)
+			}
+			if len(result.Alerts) != 1 || len(result.Sent) != 1 || len(f.messages) != 1 {
+				t.Fatalf("仅 24 小时达标的新合约应降级发送提醒：result=%+v messages=%v", result, f.messages)
+			}
+			sent := result.Sent[0]
+			if sent.Symbol != "NEWDAILYUSDT" || sent.MatchReason != monitor.MatchDaily || sent.WeekStatus != monitor.WeekMissing {
+				t.Fatalf("降级提醒元数据不正确：%+v", sent)
+			}
+			for _, want := range []string{
+				"上涨提醒\n合约：NEWDAILYUSDT",
+				"命中条件：24 小时涨幅\n",
+				"涨幅排名：1\n",
+				"24 小时涨幅：125.5%\n",
+				"已收盘周线涨幅：无已收盘周线\n",
+				"周线区间：无\n",
+				"24 小时参考起点价：8\n",
+				"最新成交价：18.04\n",
+				"检查时间：2026-01-12T01:02:03Z",
+			} {
+				if !strings.Contains(f.messages[0], want) {
+					t.Errorf("无已收盘周线降级提醒缺少 %q：%s", want, f.messages[0])
+				}
+			}
+			if strings.Contains(f.messages[0], "NEWLOWUSDT") {
+				t.Errorf("24 小时未达标且无已收盘周线的合约不应触发提醒：%s", f.messages[0])
+			}
+			for _, symbol := range []string{"NEWDAILYUSDT", "NEWLOWUSDT"} {
+				if !strings.Contains(logs.String(), symbol) {
+					t.Errorf("缺少 %s 的诊断日志：%q", symbol, logs.String())
+				}
+			}
+			if len(result.Diagnostics) != 2 {
+				t.Fatalf("应为两个无已收盘周线合约记录诊断：%+v", result.Diagnostics)
+			}
+		})
+	}
+}
+
+func TestCheckDegradesDailyMatchedAlertOnWeeklyFailure(t *testing.T) {
+	cases := []struct {
+		name   string
+		setup  func(*fixture, *monitor.Config)
+		lowDay bool
+	}{
+		{"http_503", func(f *fixture, _ *monitor.Config) { f.failures["/fapi/v1/klines/ALPHAUSDT"] = http.StatusServiceUnavailable }, false},
+		{"timeout", func(f *fixture, cfg *monitor.Config) { f.delayPath = "/fapi/v1/klines"; cfg.HTTPTimeout = 20 * time.Millisecond }, false},
+		{"malformed_structure", func(f *fixture, _ *monitor.Config) { f.weeks["ALPHAUSDT"] = [][]any{{1767571200000, "10"}} }, false},
+		{"invalid_week_time", func(f *fixture, _ *monitor.Config) { f.weeks["ALPHAUSDT"][1][6] = int64(1767571199999) }, false},
+		{"invalid_week_open", func(f *fixture, _ *monitor.Config) { f.weeks["ALPHAUSDT"][1][1] = "oops" }, false},
+		{"zero_week_close", func(f *fixture, _ *monitor.Config) { f.weeks["ALPHAUSDT"][1][4] = "0" }, false},
+		{"low_daily_http_503", func(f *fixture, _ *monitor.Config) {
+			f.tickers[0]["priceChangePercent"] = "50"
+			f.failures["/fapi/v1/klines/ALPHAUSDT"] = http.StatusServiceUnavailable
+		}, true},
+		{"low_daily_malformed", func(f *fixture, _ *monitor.Config) {
+			f.tickers[0]["priceChangePercent"] = "50"
+			f.weeks["ALPHAUSDT"] = [][]any{{1767571200000, "10"}}
+		}, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t)
+			f.add("ALPHAUSDT", "201", "10", "30.1", "10", "12")
+			cfg := f.config()
+			tc.setup(f, &cfg)
+
+			app, err := monitor.New(cfg, monitor.Options{
+				Now:    func() time.Time { return time.Date(2026, 1, 12, 1, 2, 3, 0, time.UTC) },
+				Wait:   func(context.Context, time.Duration) error { return nil },
+				Logger: log.New(io.Discard, "", 0),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			result, err := app.Check(context.Background())
+			if err == nil || result.MarketStatus != monitor.MarketPartial || len(result.MarketFailures) != 1 || result.MarketFailures[0].Symbol != "ALPHAUSDT" || result.MarketFailures[0].Global {
+				t.Fatalf("周线失败必须保留局部行情故障：result=%+v err=%v", result, err)
+			}
+			if tc.lowDay {
+				if len(result.Alerts) != 0 || len(result.Sent) != 0 || len(f.messages) != 0 {
+					t.Fatalf("24 小时未达标且周线失败不得误发上涨提醒：result=%+v messages=%v", result, f.messages)
+				}
+				return
+			}
+			if len(result.Alerts) != 1 || len(result.Sent) != 1 || len(f.messages) != 1 {
+				t.Fatalf("仅 24 小时达标且周线失败应降级发送提醒：result=%+v messages=%v", result, f.messages)
+			}
+			sent := result.Sent[0]
+			if sent.Symbol != "ALPHAUSDT" || sent.MatchReason != monitor.MatchDaily || sent.WeekStatus != monitor.WeekFailed {
+				t.Fatalf("降级提醒元数据不正确：%+v", sent)
+			}
+			for _, want := range []string{
+				"上涨提醒\n合约：ALPHAUSDT",
+				"命中条件：24 小时涨幅\n",
+				"涨幅排名：1\n",
+				"24 小时涨幅：201%\n",
+				"已收盘周线涨幅：获取失败\n",
+				"周线区间：无\n",
+				"24 小时参考起点价：10\n",
+				"最新成交价：30.1\n",
+				"检查时间：2026-01-12T01:02:03Z",
+			} {
+				if !strings.Contains(f.messages[0], want) {
+					t.Errorf("周线失败降级提醒缺少 %q：%s", want, f.messages[0])
+				}
+			}
+		})
 	}
 }

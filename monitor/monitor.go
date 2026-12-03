@@ -64,11 +64,21 @@ func matchReason(dailyMatched, weekMatched bool) MatchReason {
 	}
 }
 
+// WeekStatus 表示监控合约已收盘周线数据的可用状态。
+type WeekStatus string
+
+const (
+	WeekAvailable WeekStatus = ""
+	WeekMissing   WeekStatus = "无已收盘周线"
+	WeekFailed    WeekStatus = "获取失败"
+)
+
 // Alert 保存同轮行情与判断依据，价格来自同一个 ticker 快照，周线时间使用 UTC。
 type Alert struct {
 	Symbol         string
 	Rank           int
 	MatchReason    MatchReason
+	WeekStatus     WeekStatus
 	Change24h      string
 	WeekChange     string
 	WeekOpenTime   time.Time
@@ -293,6 +303,22 @@ func (m *Monitor) Check(ctx context.Context) (result Result, err error) {
 		daily, _ := new(big.Rat).SetString(ticker.PriceChangePercent)
 		candidates = append(candidates, candidate{rank: i + 1, ticker: ticker, dailyMatched: daily.Cmp(dayThreshold) > 0})
 	}
+	appendAlert := func(alert Alert) {
+		result.Alerts = append(result.Alerts, alert)
+		if last, ok := m.lastSent[alert.Symbol]; ok && m.now().Sub(last) < m.config.Cooldown {
+			return
+		}
+		pending = append(pending, alert)
+	}
+	degradedAlert := func(c candidate, status WeekStatus) Alert {
+		return Alert{Symbol: c.ticker.Symbol, Rank: c.rank, MatchReason: MatchDaily, WeekStatus: status, Change24h: c.ticker.PriceChangePercent, ReferencePrice: c.ticker.OpenPrice, LastPrice: c.ticker.LastPrice, CheckedAt: result.CheckedAt}
+	}
+	failWeek := func(c candidate, err error) {
+		failures = append(failures, m.marketFailure(&result, "klines", c.ticker.Symbol, err, false))
+		if c.dailyMatched && ctx.Err() == nil {
+			appendAlert(degradedAlert(c, WeekFailed))
+		}
+	}
 	// 周线只使用剩余信号有效期的一半，为排序合并、发送和限速保留另一半。
 	// 按剩余候选均分剩余预算；慢候选只能耗尽自己的份额，后排健康合约仍有请求机会。
 	// 不主动等待合并：所有候选完成（或耗尽份额）后立即发送，不延长原有信号 TTL。
@@ -310,12 +336,11 @@ func (m *Monitor) Check(ctx context.Context) (result Result, err error) {
 		requestErr := m.marketRequest(requestCtx, endpoint, &rows)
 		cancel()
 		if err := requestErr; err != nil {
-			failure := m.marketFailure(&result, "klines", ticker.Symbol, err, false)
-			failures = append(failures, failure)
+			failWeek(candidate, err)
 			continue
 		}
 		if rows == nil {
-			failures = append(failures, m.marketFailure(&result, "klines", ticker.Symbol, fmt.Errorf("周线快照缺失或无效"), false))
+			failWeek(candidate, fmt.Errorf("周线快照缺失或无效"))
 			continue
 		}
 		var selected []json.RawMessage
@@ -339,11 +364,14 @@ func (m *Monitor) Check(ctx context.Context) (result Result, err error) {
 			}
 		}
 		if malformed {
-			failures = append(failures, m.marketFailure(&result, "klines", ticker.Symbol, fmt.Errorf("周线时间或结构无效"), false))
+			failWeek(candidate, fmt.Errorf("周线时间或结构无效"))
 			continue
 		}
 		if selected == nil {
 			m.diagnose(&result, ticker.Symbol, "没有已收盘周线")
+			if candidate.dailyMatched {
+				appendAlert(degradedAlert(candidate, WeekMissing))
+			}
 			continue
 		}
 		var open, close string
@@ -353,12 +381,12 @@ func (m *Monitor) Check(ctx context.Context) (result Result, err error) {
 		json.Unmarshal(selected[6], &closeTime)
 		openPrice, ok := decimal(open)
 		if !ok || openPrice.Sign() <= 0 {
-			failures = append(failures, m.marketFailure(&result, "klines", ticker.Symbol, fmt.Errorf("周线开盘价缺失、无效或非正"), false))
+			failWeek(candidate, fmt.Errorf("周线开盘价缺失、无效或非正"))
 			continue
 		}
 		closePrice, ok := decimal(close)
 		if !ok || closePrice.Sign() <= 0 {
-			failures = append(failures, m.marketFailure(&result, "klines", ticker.Symbol, fmt.Errorf("周线收盘价缺失、无效或非正"), false))
+			failWeek(candidate, fmt.Errorf("周线收盘价缺失、无效或非正"))
 			continue
 		}
 		change := new(big.Rat).Mul(new(big.Rat).Sub(new(big.Rat).Quo(closePrice, openPrice), big.NewRat(1, 1)), big.NewRat(100, 1))
@@ -367,12 +395,7 @@ func (m *Monitor) Check(ctx context.Context) (result Result, err error) {
 		if !candidate.dailyMatched && !weekMatched {
 			continue
 		}
-		alert := Alert{Symbol: ticker.Symbol, Rank: candidate.rank, MatchReason: matchReason(candidate.dailyMatched, weekMatched), Change24h: ticker.PriceChangePercent, WeekChange: decimalText(change), WeekOpenTime: time.UnixMilli(latest).UTC(), WeekCloseTime: time.UnixMilli(closeTime).UTC(), ReferencePrice: ticker.OpenPrice, LastPrice: ticker.LastPrice, CheckedAt: result.CheckedAt}
-		result.Alerts = append(result.Alerts, alert)
-		if last, ok := m.lastSent[alert.Symbol]; ok && m.now().Sub(last) < m.config.Cooldown {
-			continue
-		}
-		pending = append(pending, alert)
+		appendAlert(Alert{Symbol: ticker.Symbol, Rank: candidate.rank, MatchReason: matchReason(candidate.dailyMatched, weekMatched), WeekStatus: WeekAvailable, Change24h: ticker.PriceChangePercent, WeekChange: decimalText(change), WeekOpenTime: time.UnixMilli(latest).UTC(), WeekCloseTime: time.UnixMilli(closeTime).UTC(), ReferencePrice: ticker.OpenPrice, LastPrice: ticker.LastPrice, CheckedAt: result.CheckedAt})
 	}
 	if len(pending) > 0 {
 		if err := m.deliverAlerts(ctx, &result, pending); err != nil {

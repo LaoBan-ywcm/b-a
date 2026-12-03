@@ -68,6 +68,7 @@ func TestMarketRateLimitIsSharedAcrossCandidatesAndRoundsAndRefreshesOnRecovery(
 			f.add("GOODUSDT", "400", "1", "5", "10", "12")
 			f.add("LIMITEDUSDT", "300", "1", "4", "10", "12")
 			f.add("LATERUSDT", "200", "1", "3", "10", "12")
+			f.add("LOWLATERUSDT", "50", "1", "1.5", "10", "12")
 			now := time.Date(2026, 1, 12, 1, 0, 0, 0, time.UTC)
 			limited := true
 			requestsDuringBan := 0
@@ -102,16 +103,22 @@ func TestMarketRateLimitIsSharedAcrossCandidatesAndRoundsAndRefreshesOnRecovery(
 				t.Fatal(err)
 			}
 			result, err := app.Check(context.Background())
-			if err == nil || len(result.Sent) != 1 || result.Sent[0].Symbol != "GOODUSDT" {
-				t.Fatalf("限流前完整候选可通知；其余候选未知：%+v %v", result, err)
+			if err == nil || len(result.Sent) != 3 || result.Sent[0].Symbol != "GOODUSDT" || result.Sent[0].WeekStatus != monitor.WeekAvailable || result.Sent[1].Symbol != "LIMITEDUSDT" || result.Sent[1].WeekStatus != monitor.WeekFailed || result.Sent[2].Symbol != "LATERUSDT" || result.Sent[2].WeekStatus != monitor.WeekFailed {
+				t.Fatalf("限流前完整候选及已确认 24 小时达标候选应通知（周线标失败），低日涨候选不得误报：%+v %v", result, err)
 			}
-			if result.MarketStatus != monitor.MarketPartial || len(result.MarketFailures) != 2 || !result.MarketFailures[0].Global || !result.MarketFailures[1].Global {
-				t.Fatalf("限流影响全局，但应保留两个未完成候选：%+v", result)
+			if len(f.messages) != 1 || strings.Contains(f.messages[0], "LOWLATERUSDT") || strings.Count(f.messages[0], "已收盘周线涨幅：获取失败\n周线区间：无\n") != 2 {
+				t.Fatalf("限流降级提醒文案不符：%v", f.messages)
+			}
+			if result.MarketStatus != monitor.MarketPartial || len(result.MarketFailures) != 3 || !result.MarketFailures[0].Global || !result.MarketFailures[1].Global || !result.MarketFailures[2].Global {
+				t.Fatalf("限流影响全局，且应保留全部三个未完成候选：%+v", result)
 			}
 			now = now.Add(tc.delay - time.Nanosecond)
 			result, err = app.Check(context.Background())
 			if err == nil || len(result.Sent) != 0 || requestsDuringBan != 0 {
 				t.Fatalf("共享限流闸门失效：%+v %v 违规请求=%d", result, err, requestsDuringBan)
+			}
+			if tc.delay > time.Minute && (len(f.messages) != 2 || !strings.Contains(f.messages[1], "行情故障") || !strings.Contains(f.messages[1], "全局")) {
+				t.Fatalf("周线触发共享限流超过一分钟应报告全局行情故障：%v", f.messages)
 			}
 			now = now.Add(time.Nanosecond)
 			for _, tick := range f.tickers {
@@ -137,14 +144,23 @@ func TestCheckDistinguishesGlobalPartialAndCompleteMarketResults(t *testing.T) {
 		{"global_http", func(f *fixture) { f.failures["/fapi/v1/time"] = 401 }, monitor.MarketFailed, 1, 0},
 		{"missing_ticker", func(f *fixture) { f.tickers = f.tickers[1:] }, monitor.MarketFailed, 1, 0},
 		{"invalid_ranking", func(f *fixture) { f.tickers[0]["priceChangePercent"] = "NaN" }, monitor.MarketFailed, 1, 0},
-		{"candidate_http", func(f *fixture) { f.failures["/fapi/v1/klines/ALPHAUSDT"] = 401 }, monitor.MarketPartial, 1, 1},
+		{"candidate_http", func(f *fixture) { f.failures["/fapi/v1/klines/ALPHAUSDT"] = 401 }, monitor.MarketPartial, 1, 2},
+		{"candidate_http_below_daily", func(f *fixture) {
+			f.tickers[0]["priceChangePercent"] = "50"
+			f.failures["/fapi/v1/klines/ALPHAUSDT"] = 401
+		}, monitor.MarketPartial, 1, 1},
 		{"candidate_price", func(f *fixture) { f.tickers[0]["lastPrice"] = "0" }, monitor.MarketPartial, 1, 1},
 		{"invalid_price_below_threshold", func(f *fixture) { f.tickers[0]["priceChangePercent"] = "50"; f.tickers[0]["lastPrice"] = "0" }, monitor.MarketPartial, 1, 1},
 		{"duplicate_ticker", func(f *fixture) { f.tickers = append(f.tickers, f.tickers[0]) }, monitor.MarketFailed, 1, 0},
 		{"duplicate_metadata", func(f *fixture) { f.metadata = append(f.metadata, f.metadata[0]) }, monitor.MarketFailed, 1, 0},
 		{"missing_metadata_field", func(f *fixture) { f.metadata[0]["status"] = "" }, monitor.MarketFailed, 1, 0},
-		{"candidate_week", func(f *fixture) { f.weeks["ALPHAUSDT"][1][4] = "NaN" }, monitor.MarketPartial, 1, 1},
-		{"no_closed_week", func(f *fixture) { f.weeks["ALPHAUSDT"] = f.weeks["ALPHAUSDT"][2:] }, monitor.MarketComplete, 0, 1},
+		{"candidate_week", func(f *fixture) { f.weeks["ALPHAUSDT"][1][4] = "NaN" }, monitor.MarketPartial, 1, 2},
+		{"candidate_week_below_daily", func(f *fixture) {
+			f.tickers[0]["priceChangePercent"] = "50"
+			f.weeks["ALPHAUSDT"][1][4] = "NaN"
+		}, monitor.MarketPartial, 1, 1},
+		{"no_closed_week", func(f *fixture) { f.weeks["ALPHAUSDT"] = f.weeks["ALPHAUSDT"][2:] }, monitor.MarketComplete, 0, 2},
+		{"no_closed_week_below_daily", func(f *fixture) { f.tickers[0]["priceChangePercent"] = "50"; f.weeks["ALPHAUSDT"] = f.weeks["ALPHAUSDT"][2:] }, monitor.MarketComplete, 0, 1},
 		{"no_signal", func(f *fixture) {
 			for _, tick := range f.tickers {
 				tick["priceChangePercent"] = "50"
@@ -235,20 +251,24 @@ func TestCheckBoundsMarketRetriesAndPreservesCancellation(t *testing.T) {
 func TestCheckRejectsInvalidGlobalAndWeeklySnapshots(t *testing.T) {
 	for _, tc := range []struct {
 		name, path, body string
+		day              string
 		want             monitor.MarketStatus
+		wantSent         int
 	}{
-		{"missing_metadata", "/fapi/v1/exchangeInfo", `{}`, monitor.MarketFailed},
-		{"null_metadata", "/fapi/v1/exchangeInfo", `{"symbols":null}`, monitor.MarketFailed},
-		{"null_tickers", "/fapi/v1/ticker/24hr", `null`, monitor.MarketFailed},
-		{"missing_time", "/fapi/v1/time", `{}`, monitor.MarketFailed},
-		{"invalid_json", "/fapi/v1/time", `TEST_SECRET`, monitor.MarketFailed},
-		{"trailing_json", "/fapi/v1/time", `{"serverTime":1768176000000} {}`, monitor.MarketFailed},
-		{"null_weeks", "/fapi/v1/klines", `null`, monitor.MarketPartial},
-		{"error_object", "/fapi/v1/klines", `{"code":-1,"msg":"TEST_SECRET"}`, monitor.MarketPartial},
+		{"missing_metadata", "/fapi/v1/exchangeInfo", `{}`, "201", monitor.MarketFailed, 0},
+		{"null_metadata", "/fapi/v1/exchangeInfo", `{"symbols":null}`, "201", monitor.MarketFailed, 0},
+		{"null_tickers", "/fapi/v1/ticker/24hr", `null`, "201", monitor.MarketFailed, 0},
+		{"missing_time", "/fapi/v1/time", `{}`, "201", monitor.MarketFailed, 0},
+		{"invalid_json", "/fapi/v1/time", `TEST_SECRET`, "201", monitor.MarketFailed, 0},
+		{"trailing_json", "/fapi/v1/time", `{"serverTime":1768176000000} {}`, "201", monitor.MarketFailed, 0},
+		{"null_weeks_daily_matched", "/fapi/v1/klines", `null`, "201", monitor.MarketPartial, 1},
+		{"error_object_daily_matched", "/fapi/v1/klines", `{"code":-1,"msg":"TEST_SECRET"}`, "201", monitor.MarketPartial, 1},
+		{"null_weeks_below_daily", "/fapi/v1/klines", `null`, "50", monitor.MarketPartial, 0},
+		{"error_object_below_daily", "/fapi/v1/klines", `{"code":-1,"msg":"TEST_SECRET"}`, "50", monitor.MarketPartial, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newFixture(t)
-			f.add("ALPHAUSDT", "201", "1", "3", "10", "12")
+			f.add("ALPHAUSDT", tc.day, "1", "3", "10", "12")
 			proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.URL.Path == tc.path {
 					io.WriteString(w, tc.body)
@@ -260,8 +280,11 @@ func TestCheckRejectsInvalidGlobalAndWeeklySnapshots(t *testing.T) {
 			cfg := f.config()
 			cfg.BinanceBaseURL = proxy.URL
 			result, err := f.check(t, cfg)
-			if err == nil || result.MarketStatus != tc.want || len(result.Sent) != 0 || len(result.MarketFailures) != 1 {
+			if err == nil || result.MarketStatus != tc.want || len(result.Sent) != tc.wantSent || len(result.MarketFailures) != 1 {
 				t.Fatalf("异常响应不可当作完整检查：%+v %v", result, err)
+			}
+			if tc.wantSent == 1 && (result.Sent[0].WeekStatus != monitor.WeekFailed || result.Sent[0].MatchReason != monitor.MatchDaily) {
+				t.Fatalf("仅 24 小时达标且周线快照异常应发送降级提醒：%+v", result.Sent[0])
 			}
 			if strings.Contains(err.Error(), "TEST_SECRET") {
 				t.Fatalf("原始响应泄露：%v", err)
@@ -418,12 +441,83 @@ func TestCheckSlowCandidatesLeaveTimeForHealthyContracts(t *testing.T) {
 			if err == nil || result.MarketStatus != monitor.MarketPartial || len(result.MarketFailures) != 2 {
 				t.Fatalf("两个慢候选必须保留局部失败：%+v %v", result, err)
 			}
-			if len(result.Sent) != 2 || result.Sent[0].Symbol != "GOOD1USDT" || result.Sent[1].Symbol != "GOOD2USDT" || len(f.messages) != 1 {
-				t.Fatalf("健康合约必须按排名合并通知，不能被慢候选耗尽有效期：%+v messages=%v err=%v", result, f.messages, err)
+			if len(result.Sent) != 4 || len(f.messages) != 1 {
+				t.Fatalf("健康合约与 24 小时达标的超时合约必须按排名合并通知，不能被慢候选耗尽有效期：%+v messages=%v err=%v", result, f.messages, err)
+			}
+			gotSymbols := []string{result.Sent[0].Symbol, result.Sent[1].Symbol, result.Sent[2].Symbol, result.Sent[3].Symbol}
+			wantSymbols := []string{"SLOW1USDT", "SLOW2USDT", "GOOD1USDT", "GOOD2USDT"}
+			if tc.healthyFirst {
+				wantSymbols = []string{"GOOD1USDT", "GOOD2USDT", "SLOW1USDT", "SLOW2USDT"}
+			}
+			if strings.Join(gotSymbols, ",") != strings.Join(wantSymbols, ",") {
+				t.Fatalf("按排名合并顺序不符：got=%v want=%v", gotSymbols, wantSymbols)
+			}
+			for _, sent := range result.Sent {
+				wantStatus := monitor.WeekAvailable
+				if strings.HasPrefix(sent.Symbol, "SLOW") {
+					wantStatus = monitor.WeekFailed
+				}
+				if sent.WeekStatus != wantStatus {
+					t.Fatalf("合约 %s 周线状态 = %q，期望 %q", sent.Symbol, sent.WeekStatus, wantStatus)
+				}
 			}
 			if elapsed := time.Since(started); elapsed >= cfg.CheckInterval {
 				t.Fatalf("采集应留出投递时间：%s", elapsed)
 			}
 		})
+	}
+}
+
+func TestCheckLowDailySlowAndFailingCandidatesIsolateFailuresAndPreserveBudget(t *testing.T) {
+	f := newFixture(t)
+	// 排名靠前的低日涨幅候选（均 <= 100%）包含慢合约和失败合约；后排低日涨但周线达标的健康合约仍须完成采集并发送。
+	f.add("SLOW1USDT", "80", "1", "1.8", "10", "12")
+	f.add("SLOW2USDT", "70", "1", "1.7", "10", "12")
+	f.add("FAILUSDT", "60", "1", "1.6", "10", "12")
+	f.add("GOOD1USDT", "20", "1", "1.2", "10", "12")
+	f.add("GOOD2USDT", "-5", "1", "0.95", "10", "12")
+	f.failures["/fapi/v1/klines/FAILUSDT"] = http.StatusBadRequest
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Query().Get("symbol"), "SLOW") {
+			<-r.Context().Done()
+			return
+		}
+		f.server.Config.Handler.ServeHTTP(w, r)
+	}))
+	defer proxy.Close()
+
+	cfg := f.config()
+	cfg.BinanceBaseURL = proxy.URL
+	cfg.CheckInterval = time.Second
+	cfg.HTTPTimeout = 10 * time.Second
+	now := time.Date(2026, 1, 12, 0, 0, 0, 0, time.UTC)
+	app, err := monitor.New(cfg, monitor.Options{
+		Now:    func() time.Time { return now },
+		Wait:   func(context.Context, time.Duration) error { return nil },
+		Logger: log.New(io.Discard, "", 0),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	started := time.Now()
+	result, err := app.Check(context.Background())
+	if err == nil || result.MarketStatus != monitor.MarketPartial || len(result.MarketFailures) != 3 {
+		t.Fatalf("三个低日涨故障候选必须全部记为局部失败：result=%+v err=%v", result, err)
+	}
+	for _, failure := range result.MarketFailures {
+		if failure.Global {
+			t.Fatalf("局部超时/报错不应误标为全局故障：%+v", failure)
+		}
+	}
+	if len(result.Sent) != 2 || result.Sent[0].Symbol != "GOOD1USDT" || result.Sent[0].MatchReason != monitor.MatchWeek || result.Sent[1].Symbol != "GOOD2USDT" || result.Sent[1].MatchReason != monitor.MatchWeek || len(f.messages) != 1 {
+		t.Fatalf("低日涨故障合约不得误发提醒，且后排健康合约应正常通过周线达标并合并发送：result=%+v messages=%v", result, f.messages)
+	}
+	for _, forbidden := range []string{"SLOW1USDT", "SLOW2USDT", "FAILUSDT"} {
+		if strings.Contains(f.messages[0], forbidden) {
+			t.Fatalf("低日涨故障合约 %s 不应出现在上涨提醒中：%s", forbidden, f.messages[0])
+		}
+	}
+	if elapsed := time.Since(started); elapsed >= cfg.CheckInterval {
+		t.Fatalf("均分采集预算应为后续健康合约与投递留出时间：%s", elapsed)
 	}
 }

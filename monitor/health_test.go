@@ -73,8 +73,8 @@ func TestCheckTracksPartialScopeAcrossGlobalFailureWithoutChangingCooldown(t *te
 		t.Fatal(err)
 	}
 	result, err := app.Check(context.Background())
-	if err == nil || len(result.Sent) != 1 || result.Sent[0].Symbol != "GOODUSDT" {
-		t.Fatalf("健康合约应正常通知：%+v %v", result, err)
+	if err == nil || len(result.Sent) != 2 || result.Sent[0].Symbol != "FAILEDUSDT" || result.Sent[0].WeekStatus != monitor.WeekFailed || result.Sent[1].Symbol != "GOODUSDT" {
+		t.Fatalf("24 小时达标合约应降级通知，健康合约应正常通知：%+v %v", result, err)
 	}
 	now = start.Add(61 * time.Second)
 	app.Check(context.Background())
@@ -169,7 +169,7 @@ func TestCheckReportsTelegramRecoveryWithoutSignalsOrReplayingOldAlerts(t *testi
 
 func TestCheckReportsDelayedRecoveryAsPastWhenSameScopeFailsAgain(t *testing.T) {
 	f := newFixture(t)
-	f.add("ALPHAUSDT", "201", "1", "3.01", "10", "12")
+	f.add("ALPHAUSDT", "50", "1", "1.5", "10", "12")
 	f.failures["/fapi/v1/klines/ALPHAUSDT"] = 400
 	now := time.Date(2026, 1, 12, 1, 0, 0, 0, time.UTC)
 	app, err := monitor.New(f.config(), monitor.Options{Now: func() time.Time { return now }, Wait: func(_ context.Context, d time.Duration) error { now = now.Add(d); return nil }, Logger: log.New(io.Discard, "", 0)})
@@ -192,7 +192,7 @@ func TestCheckReportsDelayedRecoveryAsPastWhenSameScopeFailsAgain(t *testing.T) 
 		t.Fatalf("健康消息失败不能递归通知：%v", f.messages)
 	}
 	f.failures["/fapi/v1/klines/ALPHAUSDT"] = 400
-	f.tickers[0]["priceChangePercent"] = "201"
+	f.tickers[0]["priceChangePercent"] = "50"
 	now = now.Add(61 * time.Second)
 	app.Check(context.Background())
 	f.telegramResponse = `{"ok":true}`
@@ -213,7 +213,7 @@ func TestCheckBoundsCombinedHealthMessagesAndSharesAlertRateLimit(t *testing.T) 
 	f := newFixture(t)
 	for i := 0; i < 15; i++ {
 		symbol := fmt.Sprintf("OLD%02d", i) + strings.Repeat("🚀", 100)
-		f.add(symbol, "300", "1", "4", "10", "12")
+		f.add(symbol, "50", "1", "1.5", "10", "12")
 		f.failures["/fapi/v1/klines/"+symbol] = 400
 	}
 	cfg := f.config()
@@ -228,7 +228,7 @@ func TestCheckBoundsCombinedHealthMessagesAndSharesAlertRateLimit(t *testing.T) 
 	app.Check(context.Background())
 	for i := 0; i < 15; i++ {
 		symbol := fmt.Sprintf("NEW%02d", i) + strings.Repeat("🚀", 100)
-		f.add(symbol, "300", "1", "4", "10", "12")
+		f.add(symbol, "50", "1", "1.5", "10", "12")
 		f.failures["/fapi/v1/klines/"+symbol] = 400
 	}
 	now = now.Add(61 * time.Second)
@@ -339,4 +339,66 @@ func TestRunSimulatesStartupFilteringAlertsCooldownFailureRecoveryAndRestart(t *
 		t.Fatalf("原冷却到期应只通知 ALPHA：%+v %v", result, err)
 	}
 	t.Log("模拟完成：启动立即检查 → BETA 恰好100%被筛除 → ALPHA上涨提醒 → 冷却 → 全局故障持续超过一分钟 → 故障去重 → BETA新上涨与全局恢复共享限速 → 重启保留独立冷却 → ALPHA冷却到期再次提醒")
+}
+
+func TestCheckDailyMatchedWeeklyFailureNotifiesPartialHealthAndRecovery(t *testing.T) {
+	f := newFixture(t)
+	f.add("DAILYFAILUSDT", "201", "10", "30.1", "10", "12")
+	f.failures["/fapi/v1/klines/DAILYFAILUSDT"] = 400
+	start := time.Date(2026, 1, 12, 1, 0, 0, 0, time.UTC)
+	now := start
+	app, err := monitor.New(f.config(), monitor.Options{
+		Now:    func() time.Time { return now },
+		Wait:   func(_ context.Context, d time.Duration) error { now = now.Add(d); return nil },
+		Logger: log.New(io.Discard, "", 0),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 第 1 轮（t=0）：24 小时达标但周线失败，仍发出降级上涨提醒并开始局部故障计时。
+	result, err := app.Check(context.Background())
+	if err == nil || result.MarketStatus != monitor.MarketPartial || len(result.Sent) != 1 || result.Sent[0].WeekStatus != monitor.WeekFailed || len(f.messages) != 1 {
+		t.Fatalf("首轮应发送降级上涨提醒并记录局部故障：result=%+v err=%v messages=%v", result, err, f.messages)
+	}
+	if !strings.Contains(f.messages[0], "命中条件：24 小时涨幅\n") || !strings.Contains(f.messages[0], "已收盘周线涨幅：获取失败\n") || !strings.Contains(f.messages[0], "周线区间：无\n") {
+		t.Fatalf("降级上涨提醒正文不符：%s", f.messages[0])
+	}
+
+	// 第 2 轮（t=60s）：恰好满 1 分钟不发送行情故障通知，上涨提醒处于冷却期。
+	now = start.Add(time.Minute)
+	if _, err := app.Check(context.Background()); err == nil || len(f.messages) != 1 {
+		t.Fatalf("恰好 1 分钟不应发送故障通知：err=%v messages=%v", err, f.messages)
+	}
+
+	// 第 3 轮（t=61s）：连续失败严格超过 1 分钟，发送一次局部行情故障通知。
+	now = start.Add(61 * time.Second)
+	if _, err := app.Check(context.Background()); err == nil || len(f.messages) != 2 {
+		t.Fatalf("超过 1 分钟应发送一次局部行情故障通知：err=%v messages=%v", err, f.messages)
+	}
+	if !strings.Contains(f.messages[1], "行情故障") || !strings.Contains(f.messages[1], "局部合约 DAILYFAILUSDT") {
+		t.Fatalf("局部行情故障通知内容不符：%s", f.messages[1])
+	}
+
+	// 第 4 轮（t=122s）：持续失败不重复刷屏。
+	now = start.Add(122 * time.Second)
+	if _, err := app.Check(context.Background()); err == nil || len(f.messages) != 2 {
+		t.Fatalf("持续故障不应重复通知：err=%v messages=%v", err, f.messages)
+	}
+
+	// 第 5 轮（t=183s）：周线接口恢复，发送一次行情恢复通知。
+	f.failures["/fapi/v1/klines/DAILYFAILUSDT"] = 0
+	now = start.Add(183 * time.Second)
+	if result, err := app.Check(context.Background()); err != nil || result.MarketStatus != monitor.MarketComplete || len(f.messages) != 3 {
+		t.Fatalf("周线恢复后应发送一次恢复通知：result=%+v err=%v messages=%v", result, err, f.messages)
+	}
+	if !strings.Contains(f.messages[2], "行情恢复") || !strings.Contains(f.messages[2], "局部合约 DAILYFAILUSDT") {
+		t.Fatalf("局部行情恢复通知内容不符：%s", f.messages[2])
+	}
+
+	// 第 6 轮（t=244s）：恢复通知只发送一次。
+	now = start.Add(244 * time.Second)
+	if _, err := app.Check(context.Background()); err != nil || len(f.messages) != 3 {
+		t.Fatalf("恢复通知不应重复发送：err=%v messages=%v", err, f.messages)
+	}
 }
