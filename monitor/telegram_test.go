@@ -167,6 +167,7 @@ func TestCheckPreservesLongTelegramLimitAcrossRoundsAndRechecksMarket(t *testing
 	}
 	now = start.Add(2 * time.Minute)
 	f.tickers[0]["priceChangePercent"] = "90"
+	f.setClosedWeekClose("ALPHAUSDT", "11")
 	result, err := app.Check(context.Background())
 	if err != nil || len(result.Sent) != 0 || attempts != 2 {
 		t.Fatalf("恢复后必须重新筛选，无效旧信号不得补发：%+v %v", result, err)
@@ -303,5 +304,62 @@ func TestCheckRejectsAnOversizedContractWithoutTruncatingItsEvidence(t *testing.
 	result, err := f.check(t, f.config())
 	if err == nil || len(result.Sent) != 0 || len(f.messages) != 0 {
 		t.Fatalf("单合约超限不得截断证据或发送非法消息：sent=%d messages=%d err=%v", len(result.Sent), len(f.messages), err)
+	}
+}
+
+func TestCheckMergesMultiBranchAlertsInRankOrderAndSplitsWithinLimit(t *testing.T) {
+	f := newFixture(t)
+	// 故意乱序添加，验证按 24 小时涨幅排名合并且各分支命中条件准确。
+	f.add("WEEKUSDT", "-2.5", "10", "9.75", "10", "12")
+	f.setClosedWeekClose("WEEKUSDT", "13") // +30%
+	f.add("DAILYUSDT", "210", "10", "31", "10", "12")
+	f.setClosedWeekClose("DAILYUSDT", "11") // +10%
+	f.add("BOTHUSDT", "150", "10", "25", "10", "12")
+	f.setClosedWeekClose("BOTHUSDT", "14") // +40%
+
+	result, err := f.check(t, f.config())
+	if err != nil || len(result.Sent) != 3 || len(f.messages) != 1 {
+		t.Fatalf("同轮多分支达标应按排名合并为一条：sent=%+v messages=%v err=%v", result.Sent, f.messages, err)
+	}
+	msg := f.messages[0]
+	dailyIdx := strings.Index(msg, "合约：DAILYUSDT\n命中条件：24 小时涨幅\n涨幅排名：1")
+	bothIdx := strings.Index(msg, "合约：BOTHUSDT\n命中条件：24 小时涨幅与已收盘周线涨幅\n涨幅排名：2")
+	weekIdx := strings.Index(msg, "合约：WEEKUSDT\n命中条件：已收盘周线涨幅\n涨幅排名：3")
+	if dailyIdx < 0 || bothIdx < 0 || weekIdx < 0 || !(dailyIdx < bothIdx && bothIdx < weekIdx) || strings.Count(msg, "检查时间：") != 3 {
+		t.Fatalf("多分支合并顺序或命中条件不正确：%s", msg)
+	}
+
+	// 超过 4096 UTF-16 编码单元时，多分支合约块应按完整合约拆分并遵守每秒一条限速。
+	f2 := newFixture(t)
+	dailyLong := "DAILY" + strings.Repeat("🚀", 1000)
+	weekLong := "WEEK" + strings.Repeat("甲", 2000)
+	f2.add(weekLong, "-1", "10", "9.9", "10", "12")
+	f2.setClosedWeekClose(weekLong, "12") // +20%
+	f2.add(dailyLong, "120", "10", "22", "10", "12")
+	f2.setClosedWeekClose(dailyLong, "9") // -10%
+	now := time.Date(2026, 1, 12, 1, 0, 0, 0, time.UTC)
+	var waits []time.Duration
+	app, err := monitor.New(f2.config(), monitor.Options{Now: func() time.Time { return now }, Logger: log.New(io.Discard, "", 0), Wait: func(_ context.Context, d time.Duration) error {
+		waits = append(waits, d)
+		now = now.Add(d)
+		return nil
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err = app.Check(context.Background())
+	if err != nil || len(result.Sent) != 2 || len(f2.messages) != 2 {
+		t.Fatalf("多分支超长应拆分为两条完整消息：sent=%d messages=%d err=%v", len(result.Sent), len(f2.messages), err)
+	}
+	if !strings.Contains(f2.messages[0], "命中条件：24 小时涨幅\n") || !strings.Contains(f2.messages[1], "命中条件：已收盘周线涨幅\n") {
+		t.Fatalf("拆分后命中条件丢失：%v", f2.messages)
+	}
+	for i, part := range f2.messages {
+		if len(utf16.Encode([]rune(part))) > 4096 || strings.Count(part, "检查时间：") != 1 {
+			t.Fatalf("第 %d 条消息超限或拆散合约", i)
+		}
+	}
+	if len(waits) != 1 || waits[0] < time.Second {
+		t.Fatalf("拆分发送应遵守每秒一条限速：waits=%v", waits)
 	}
 }

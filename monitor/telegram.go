@@ -14,7 +14,13 @@ import (
 )
 
 func alertText(alert Alert) string {
-	return fmt.Sprintf("上涨提醒\n合约：%s\n涨幅排名：%d\n24 小时涨幅：%s%%\n已收盘周线涨幅：%s%%\n周线区间：%s 至 %s\n24 小时参考起点价：%s\n最新成交价：%s\n检查时间：%s", alert.Symbol, alert.Rank, alert.Change24h, alert.WeekChange, alert.WeekOpenTime.Format(time.RFC3339Nano), alert.WeekCloseTime.Format(time.RFC3339Nano), alert.ReferencePrice, alert.LastPrice, alert.CheckedAt.Format(time.RFC3339Nano))
+	weekChange := alert.WeekChange + "%"
+	weekRange := alert.WeekOpenTime.Format(time.RFC3339Nano) + " 至 " + alert.WeekCloseTime.Format(time.RFC3339Nano)
+	if alert.WeekStatus != WeekAvailable {
+		weekChange = string(alert.WeekStatus)
+		weekRange = "无"
+	}
+	return fmt.Sprintf("上涨提醒\n合约：%s\n命中条件：%s\n涨幅排名：%d\n24 小时涨幅：%s%%\n已收盘周线涨幅：%s\n周线区间：%s\n24 小时参考起点价：%s\n最新成交价：%s\n检查时间：%s", alert.Symbol, alert.MatchReason, alert.Rank, alert.Change24h, weekChange, weekRange, alert.ReferencePrice, alert.LastPrice, alert.CheckedAt.Format(time.RFC3339Nano))
 }
 
 // deliverAlerts 按完整合约块拆分纯文本；采用 UTF-16 长度的保守上限，避免 emoji 占两个编码单元时越界。
