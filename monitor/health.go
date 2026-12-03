@@ -3,10 +3,13 @@ package monitor
 import (
 	"context"
 	"fmt"
+	"html"
 	"sort"
 	"strings"
 	"time"
 )
+
+const healthTimeLayout = "01-02 15:04:05"
 
 // telegramIncident 只保存当前通知中断的起点和失败次数，不积压失败消息正文。
 type telegramIncident struct {
@@ -34,9 +37,9 @@ func (s *healthSummary) add(scope string, since time.Time) {
 	}
 	name := "全局行情获取（部分已有完整数据的合约可能仍可检查）"
 	if scope != "" {
-		name = "局部合约 " + shortScope(scope)
+		name = "局部合约 <code>" + html.EscapeString(shortScope(scope)) + "</code>"
 	}
-	s.entries = append(s.entries, name+"；开始时间："+since.Format(time.RFC3339Nano))
+	s.entries = append(s.entries, "• "+name+" · "+since.Format(healthTimeLayout)+" 起")
 }
 
 func shortScope(scope string) string {
@@ -106,13 +109,17 @@ func (m *Monitor) finishHealth(ctx context.Context, result *Result) error {
 	}
 	var sections []string
 	if incident := m.telegramIncident; incident != nil {
-		sections = append(sections, fmt.Sprintf("Telegram 通知恢复\n中断开始：%s\n中断时长：%s\n失败投递：%d 次\n期间旧行情通知已丢弃，按当前行情继续检查。", incident.since.Format(time.RFC3339Nano), m.now().Sub(incident.since), incident.failures))
+		duration := m.now().Sub(incident.since)
+		if duration >= time.Second {
+			duration = duration.Round(time.Second)
+		}
+		sections = append(sections, fmt.Sprintf("✅ <b>Telegram 通知恢复</b>\n中断：%s 起（时长 %s，失败 %d 次）\n期间旧行情通知已丢弃，按当前行情继续检查。", incident.since.Format(healthTimeLayout), duration, incident.failures))
 	}
 	if failures.count > 0 {
-		sections = append(sections, "行情故障\n范围：\n"+failures.text())
+		sections = append(sections, "⚠️ <b>行情故障</b>\n"+failures.text())
 	}
 	if m.marketRecoveries.count > 0 {
-		sections = append(sections, "行情恢复\n范围：\n"+m.marketRecoveries.text()+"\n此前事件已恢复：当时已能正常检查，或相关合约已不再需要检查。")
+		sections = append(sections, "✅ <b>行情恢复</b>\n"+m.marketRecoveries.text()+"\n此前事件已恢复：当时已能正常检查，或相关合约已不再需要检查。")
 		if current[""] {
 			sections = append(sections, "当前存在全局行情故障，不能确认全部监控范围。")
 		} else if len(current) > 0 {
@@ -124,7 +131,7 @@ func (m *Monitor) finishHealth(ctx context.Context, result *Result) error {
 	if len(sections) == 0 {
 		return nil
 	}
-	text := strings.Join(sections, "\n\n") + "\n检查时间：" + m.now().Format(time.RFC3339Nano)
+	text := strings.Join(sections, "\n\n") + "\n\n检查时间：" + m.now().Format(healthTimeLayout)
 	if err := m.sendTelegram(ctx, text, m.now().Add(time.Minute)); err != nil {
 		return &CheckError{Service: "Telegram", Operation: "health", Err: err}
 	}

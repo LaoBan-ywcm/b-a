@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"html"
 	"io"
 	"net/http"
 	"strconv"
@@ -13,33 +14,72 @@ import (
 	"unicode/utf16"
 )
 
-func alertText(alert Alert) string {
-	weekChange := alert.WeekChange + "%"
-	weekRange := alert.WeekOpenTime.Format(time.RFC3339Nano) + " 至 " + alert.WeekCloseTime.Format(time.RFC3339Nano)
-	if alert.WeekStatus != WeekAvailable {
-		weekChange = string(alert.WeekStatus)
-		weekRange = "无"
-	}
-	return fmt.Sprintf("上涨提醒\n合约：%s\n命中条件：%s\n涨幅排名：%d\n24 小时涨幅：%s%%\n已收盘周线涨幅：%s\n周线区间：%s\n24 小时参考起点价：%s\n最新成交价：%s\n检查时间：%s", alert.Symbol, alert.MatchReason, alert.Rank, alert.Change24h, weekChange, weekRange, alert.ReferencePrice, alert.LastPrice, alert.CheckedAt.Format(time.RFC3339Nano))
+func alertHeader(checkedAt time.Time) string {
+	return "🚀 <b>上涨提醒</b> · " + checkedAt.Format("01-02 15:04")
 }
 
-// deliverAlerts 按完整合约块拆分纯文本；采用 UTF-16 长度的保守上限，避免 emoji 占两个编码单元时越界。
+func matchReasonLabel(reason MatchReason) string {
+	switch reason {
+	case MatchDaily:
+		return "24h 涨幅"
+	case MatchWeek:
+		return "已收盘周线"
+	case MatchBoth:
+		return "24h + 周线"
+	default:
+		return html.EscapeString(string(reason))
+	}
+}
+
+// formatSignedPercent 仅用于通知展示，保留两位小数并附带正负号；筛选比较始终使用精确有理数。
+func formatSignedPercent(raw string) string {
+	n, ok := decimal(raw)
+	if !ok {
+		return html.EscapeString(raw) + "%"
+	}
+	text := n.FloatString(2)
+	if !strings.HasPrefix(text, "-") {
+		text = "+" + text
+	}
+	return text + "%"
+}
+
+func alertText(alert Alert) string {
+	daily := formatSignedPercent(alert.Change24h)
+	if alert.MatchReason == MatchDaily || alert.MatchReason == MatchBoth {
+		daily = "<b>" + daily + "</b>"
+	}
+	var week string
+	if alert.WeekStatus == WeekAvailable {
+		week = formatSignedPercent(alert.WeekChange)
+		if alert.MatchReason == MatchWeek || alert.MatchReason == MatchBoth {
+			week = "<b>" + week + "</b>"
+		}
+	} else {
+		week = html.EscapeString(string(alert.WeekStatus))
+	}
+	return fmt.Sprintf("<b>#%d</b> <code>%s</code>（%s）\n24h %s ｜ 上周 %s ｜ 现价 <code>%s</code>",
+		alert.Rank,
+		html.EscapeString(alert.Symbol),
+		matchReasonLabel(alert.MatchReason),
+		daily,
+		week,
+		html.EscapeString(alert.LastPrice),
+	)
+}
+
+// deliverAlerts 按完整合约块拆分 HTML 通知；采用原始文本 UTF-16 长度的保守上限，避免 emoji 占两个编码单元时越界。
 // 同轮结果已完成排序，立即合并即可，主动合并等待为零；每批确认后独立保存，后续批次失败不会回滚成功冷却。
 func (m *Monitor) deliverAlerts(ctx context.Context, result *Result, alerts []Alert) error {
+	header := alertHeader(result.CheckedAt)
+	headerUnits := len(utf16.Encode([]rune(header)))
 	for len(alerts) > 0 {
 		var blocks []string
-		size := 0
+		size := headerUnits
 		count := 0
 		for _, alert := range alerts {
 			block := alertText(alert)
-			units := len(utf16.Encode([]rune(block)))
-			if units > 4096 {
-				break
-			}
-			extra := units
-			if count > 0 {
-				extra += 2
-			}
+			extra := 2 + len(utf16.Encode([]rune(block)))
 			if size+extra > 4096 {
 				break
 			}
@@ -50,7 +90,8 @@ func (m *Monitor) deliverAlerts(ctx context.Context, result *Result, alerts []Al
 		if count == 0 {
 			return &CheckError{Service: "Telegram", Operation: "sendMessage", Err: fmt.Errorf("单个合约结果超出消息长度限制")}
 		}
-		if err := m.sendTelegram(ctx, strings.Join(blocks, "\n\n"), result.CheckedAt.Add(min(m.config.CheckInterval, time.Minute))); err != nil {
+		message := header + "\n\n" + strings.Join(blocks, "\n\n")
+		if err := m.sendTelegram(ctx, message, result.CheckedAt.Add(min(m.config.CheckInterval, time.Minute))); err != nil {
 			failure := &CheckError{Service: "Telegram", Operation: "sendMessage", Err: err}
 			m.diagnose(result, "", failure.Error())
 			return failure
@@ -86,7 +127,11 @@ func (m *Monitor) sendTelegram(ctx context.Context, text string, expires time.Ti
 			m.logger.Printf("Telegram 通知中断：开始 %s，失败投递 %d 次：%v", m.telegramIncident.since.Format(time.RFC3339Nano), m.telegramIncident.failures, sendErr)
 		}
 	}()
-	body, _ := json.Marshal(map[string]string{"chat_id": m.config.TelegramChatID, "text": text})
+	body, _ := json.Marshal(map[string]string{
+		"chat_id":    m.config.TelegramChatID,
+		"text":       text,
+		"parse_mode": "HTML",
+	})
 	var lastErr error
 	for attempt := 0; attempt < 3; attempt++ {
 		if err := ctx.Err(); err != nil {
