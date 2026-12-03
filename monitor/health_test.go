@@ -100,6 +100,7 @@ func TestCheckTracksPartialScopeAcrossGlobalFailureWithoutChangingCooldown(t *te
 	}
 	f.failures["/fapi/v1/klines/FAILEDUSDT"] = 0
 	f.tickers[0]["priceChangePercent"] = "50"
+	f.weeks["FAILEDUSDT"][1][4] = "11"
 	now = start.Add(304 * time.Second)
 	app.Check(context.Background())
 	if len(f.messages) != 5 || !strings.Contains(f.messages[4], "行情恢复") || !strings.Contains(f.messages[4], "FAILEDUSDT") || !strings.Contains(f.messages[4], "不再需要检查") {
@@ -139,6 +140,7 @@ func TestCheckReportsTelegramRecoveryWithoutSignalsOrReplayingOldAlerts(t *testi
 	}
 	// 上涨条件消失后，仍须主动检查通知链路是否恢复，不能依赖下一次上涨信号。
 	f.tickers[0]["priceChangePercent"] = "10"
+	f.weeks["ALPHAUSDT"][1][4] = "11"
 	now = now.Add(time.Minute)
 	result, err = app.Check(context.Background())
 	if err == nil || len(f.messages) != 2 || result.MarketStatus != monitor.MarketComplete {
@@ -181,12 +183,15 @@ func TestCheckReportsDelayedRecoveryAsPastWhenSameScopeFailsAgain(t *testing.T) 
 		t.Fatalf("首先通知一次局部故障：%v", f.messages)
 	}
 	f.telegramResponse = `{"ok":false,"error_code":401}`
+	f.failures["/fapi/v1/klines/ALPHAUSDT"] = 0
 	f.tickers[0]["priceChangePercent"] = "10"
+	f.weeks["ALPHAUSDT"][1][4] = "11"
 	now = now.Add(61 * time.Second)
 	app.Check(context.Background())
 	if len(f.messages) != 2 {
 		t.Fatalf("健康消息失败不能递归通知：%v", f.messages)
 	}
+	f.failures["/fapi/v1/klines/ALPHAUSDT"] = 400
 	f.tickers[0]["priceChangePercent"] = "201"
 	now = now.Add(61 * time.Second)
 	app.Check(context.Background())
@@ -233,6 +238,8 @@ func TestCheckBoundsCombinedHealthMessagesAndSharesAlertRateLimit(t *testing.T) 
 	}
 	for _, tick := range f.tickers[:15] {
 		tick["priceChangePercent"] = "10"
+		f.failures["/fapi/v1/klines/"+tick["symbol"]] = 0
+		f.weeks[tick["symbol"]][1][4] = "11"
 	}
 	f.add("GOODUSDT", "201", "1", "3.01", "10", "12")
 	now = now.Add(61 * time.Second)
@@ -274,6 +281,7 @@ func TestRunSimulatesStartupFilteringAlertsCooldownFailureRecoveryAndRestart(t *
 	f := newFixture(t)
 	f.add("ALPHAUSDT", "201", "1", "3.01", "10", "12")
 	f.add("BETAUSDT", "100", "1", "2", "10", "12")
+	f.weeks["BETAUSDT"][1][4] = "11"
 	start := time.Date(2026, 1, 12, 1, 0, 0, 0, time.UTC)
 	now := start
 	ctx, cancel := context.WithCancel(context.Background())

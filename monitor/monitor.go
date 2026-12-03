@@ -44,10 +44,31 @@ type Options struct {
 	Logger *log.Logger
 }
 
+// MatchReason 表示异常上涨命中的筛选条件。
+type MatchReason string
+
+const (
+	MatchDaily MatchReason = "24 小时涨幅"
+	MatchWeek  MatchReason = "已收盘周线涨幅"
+	MatchBoth  MatchReason = "24 小时涨幅与已收盘周线涨幅"
+)
+
+func matchReason(dailyMatched, weekMatched bool) MatchReason {
+	switch {
+	case dailyMatched && weekMatched:
+		return MatchBoth
+	case dailyMatched:
+		return MatchDaily
+	default:
+		return MatchWeek
+	}
+}
+
 // Alert 保存同轮行情与判断依据，价格来自同一个 ticker 快照，周线时间使用 UTC。
 type Alert struct {
 	Symbol         string
 	Rank           int
+	MatchReason    MatchReason
 	Change24h      string
 	WeekChange     string
 	WeekOpenTime   time.Time
@@ -254,9 +275,12 @@ func (m *Monitor) Check(ctx context.Context) (result Result, err error) {
 	var failures []error
 	var pending []Alert
 	type candidate struct {
-		rank   int
-		ticker ticker
+		rank         int
+		ticker       ticker
+		dailyMatched bool
 	}
+	dayThreshold, _ := new(big.Rat).SetString(m.config.DayThreshold)
+	weekThreshold, _ := new(big.Rat).SetString(m.config.WeekThreshold)
 	var candidates []candidate
 	for i, ticker := range ranked {
 		if excluded[ticker.Symbol] {
@@ -267,11 +291,7 @@ func (m *Monitor) Check(ctx context.Context) (result Result, err error) {
 			continue
 		}
 		daily, _ := new(big.Rat).SetString(ticker.PriceChangePercent)
-		dayThreshold, _ := new(big.Rat).SetString(m.config.DayThreshold)
-		if daily.Cmp(dayThreshold) <= 0 {
-			continue
-		}
-		candidates = append(candidates, candidate{rank: i + 1, ticker: ticker})
+		candidates = append(candidates, candidate{rank: i + 1, ticker: ticker, dailyMatched: daily.Cmp(dayThreshold) > 0})
 	}
 	// 周线只使用剩余信号有效期的一半，为排序合并、发送和限速保留另一半。
 	// 按剩余候选均分剩余预算；慢候选只能耗尽自己的份额，后排健康合约仍有请求机会。
@@ -343,11 +363,11 @@ func (m *Monitor) Check(ctx context.Context) (result Result, err error) {
 		}
 		change := new(big.Rat).Mul(new(big.Rat).Sub(new(big.Rat).Quo(closePrice, openPrice), big.NewRat(1, 1)), big.NewRat(100, 1))
 		// 阈值比较始终使用精确有理数；仅展示时舍入，避免浮点误差改变 100%/20% 边界。
-		weekThreshold, _ := new(big.Rat).SetString(m.config.WeekThreshold)
-		if change.Cmp(weekThreshold) < 0 {
+		weekMatched := change.Cmp(weekThreshold) >= 0
+		if !candidate.dailyMatched && !weekMatched {
 			continue
 		}
-		alert := Alert{Symbol: ticker.Symbol, Rank: candidate.rank, Change24h: ticker.PriceChangePercent, WeekChange: decimalText(change), WeekOpenTime: time.UnixMilli(latest).UTC(), WeekCloseTime: time.UnixMilli(closeTime).UTC(), ReferencePrice: ticker.OpenPrice, LastPrice: ticker.LastPrice, CheckedAt: result.CheckedAt}
+		alert := Alert{Symbol: ticker.Symbol, Rank: candidate.rank, MatchReason: matchReason(candidate.dailyMatched, weekMatched), Change24h: ticker.PriceChangePercent, WeekChange: decimalText(change), WeekOpenTime: time.UnixMilli(latest).UTC(), WeekCloseTime: time.UnixMilli(closeTime).UTC(), ReferencePrice: ticker.OpenPrice, LastPrice: ticker.LastPrice, CheckedAt: result.CheckedAt}
 		result.Alerts = append(result.Alerts, alert)
 		if last, ok := m.lastSent[alert.Symbol]; ok && m.now().Sub(last) < m.config.Cooldown {
 			continue

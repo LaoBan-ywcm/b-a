@@ -116,6 +116,7 @@ func TestMarketRateLimitIsSharedAcrossCandidatesAndRoundsAndRefreshesOnRecovery(
 			now = now.Add(time.Nanosecond)
 			for _, tick := range f.tickers {
 				tick["priceChangePercent"] = "99"
+				f.weeks[tick["symbol"]][1][4] = "11"
 			}
 			result, err = app.Check(context.Background())
 			if err != nil || len(result.Sent) != 0 || len(result.Alerts) != 0 {
@@ -147,6 +148,7 @@ func TestCheckDistinguishesGlobalPartialAndCompleteMarketResults(t *testing.T) {
 		{"no_signal", func(f *fixture) {
 			for _, tick := range f.tickers {
 				tick["priceChangePercent"] = "50"
+				f.weeks[tick["symbol"]][1][4] = "11"
 			}
 		}, monitor.MarketComplete, 0, 0},
 		{"notification_failure", func(f *fixture) { f.telegramResponse = `{"ok":false}` }, monitor.MarketComplete, 0, 0},

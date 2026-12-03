@@ -25,6 +25,7 @@ type fixture struct {
 	tickers          []map[string]string
 	weeks            map[string][][]any
 	serverTime       int64
+	klineRequests    []string
 	messages         []string
 	failures         map[string]int
 	telegramResponse string
@@ -77,7 +78,9 @@ func newFixture(t *testing.T) *fixture {
 			if r.URL.Query().Get("interval") != "1w" {
 				t.Errorf("周线周期 = %s", r.URL.RawQuery)
 			}
-			weeks := f.weeks[r.URL.Query().Get("symbol")]
+			symbol := r.URL.Query().Get("symbol")
+			f.klineRequests = append(f.klineRequests, symbol)
+			weeks := f.weeks[symbol]
 			if weeks == nil {
 				weeks = [][]any{}
 			}
@@ -141,7 +144,10 @@ func TestCheckSendsVerifiableRisingAlert(t *testing.T) {
 	if len(result.Sent) != 1 || len(f.messages) != 1 {
 		t.Fatalf("上涨提醒结果 = %+v, 消息 = %v", result, f.messages)
 	}
-	for _, want := range []string{"ALPHAUSDT", "排名：1", "24 小时涨幅：125.5%", "已收盘周线涨幅：400%", "参考起点价：8", "最新成交价：18.04", "2026-01-05T00:00:00Z", "2026-01-11T23:59:59.999Z", "2026-01-12T01:02:03Z"} {
+	if result.Sent[0].MatchReason != monitor.MatchBoth {
+		t.Fatalf("同时满足时命中条件 = %q", result.Sent[0].MatchReason)
+	}
+	for _, want := range []string{"ALPHAUSDT", "命中条件：24 小时涨幅与已收盘周线涨幅\n", "排名：1", "24 小时涨幅：125.5%", "已收盘周线涨幅：400%", "参考起点价：8", "最新成交价：18.04", "2026-01-05T00:00:00Z", "2026-01-11T23:59:59.999Z", "2026-01-12T01:02:03Z"} {
 		if !strings.Contains(f.messages[0], want) {
 			t.Errorf("上涨提醒缺少 %q：%s", want, f.messages[0])
 		}
@@ -176,12 +182,14 @@ func TestCheckUsesExactDailyAndClosedWeeklyThresholds(t *testing.T) {
 	cases := []struct {
 		name, day, week string
 		want            int
+		wantReason      monitor.MatchReason
 	}{
-		{"daily_equal", "100", "12", 0},
-		{"daily_below", "99.999999999999999999", "12", 0},
-		{"daily_above_week_equal", "100.000000000000000001", "12", 1},
-		{"week_below", "101", "11.999999999999999999", 0},
-		{"week_above", "101", "12.000000000000000001", 1},
+		{"neither_daily_equal_week_below", "100", "11.999999999999999999", 0, ""},
+		{"neither_daily_below_week_below", "99.999999999999999999", "11.999999999999999999", 0, ""},
+		{"daily_above_week_below", "100.000000000000000001", "11.999999999999999999", 1, monitor.MatchDaily},
+		{"daily_equal_week_equal", "100", "12", 1, monitor.MatchWeek},
+		{"daily_below_week_above", "99.999999999999999999", "12.000000000000000001", 1, monitor.MatchWeek},
+		{"daily_above_week_equal", "100.000000000000000001", "12", 1, monitor.MatchBoth},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -192,8 +200,16 @@ func TestCheckUsesExactDailyAndClosedWeeklyThresholds(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if len(result.Sent) != tc.want {
+			if len(result.Sent) != tc.want || len(result.Alerts) != tc.want {
 				t.Fatalf("发送 %d 条，期望 %d；%+v", len(result.Sent), tc.want, result)
+			}
+			if tc.want == 1 {
+				if result.Sent[0].MatchReason != tc.wantReason {
+					t.Fatalf("命中条件 = %q，期望 %q", result.Sent[0].MatchReason, tc.wantReason)
+				}
+				if !strings.Contains(f.messages[0], "命中条件："+string(tc.wantReason)+"\n") {
+					t.Fatalf("通知缺少命中条件 %q：%s", tc.wantReason, f.messages[0])
+				}
 			}
 		})
 	}
@@ -312,21 +328,22 @@ func TestCheckRequiresValidExchangeTime(t *testing.T) {
 }
 
 func TestCheckSelectsNewestClosedWeekAtExchangeTimeBoundary(t *testing.T) {
-	f := newFixture(t)
-	f.add("ALPHAUSDT", "201", "1", "3", "10", "12")
-	// 最新一周低于门槛；只有其收盘时间严格早于交易所时间时才替代上一根已收盘周线。
-	f.weeks["ALPHAUSDT"][2][4] = "11"
-	f.weeks["ALPHAUSDT"] = [][]any{f.weeks["ALPHAUSDT"][2], f.weeks["ALPHAUSDT"][0], f.weeks["ALPHAUSDT"][1]}
 	for _, tc := range []struct {
 		at   int64
 		want int
 	}{{1768780799999, 1}, {1768780800000, 0}} {
+		f := newFixture(t)
+		// 24 小时涨幅低于门槛，是否触发完全取决于交易所时间边界选中的最近已收盘周线。
+		f.add("ALPHAUSDT", "50", "1", "1.5", "10", "12")
+		// 最新一周低于门槛；只有其收盘时间严格早于交易所时间时才替代上一根已收盘周线。
+		f.weeks["ALPHAUSDT"][2][4] = "11"
+		f.weeks["ALPHAUSDT"] = [][]any{f.weeks["ALPHAUSDT"][2], f.weeks["ALPHAUSDT"][0], f.weeks["ALPHAUSDT"][1]}
 		f.serverTime = tc.at
 		result, err := f.check(t, f.config())
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(result.Sent) != tc.want {
+		if len(result.Alerts) != tc.want || len(result.Sent) != tc.want {
 			t.Fatalf("交易所时间 %d：结果 %+v", tc.at, result)
 		}
 	}
@@ -387,21 +404,109 @@ func TestCheckDefaultTopTenAndConfiguredThresholds(t *testing.T) {
 	}
 	cfg.TopN = 1
 	cfg.Excluded = nil
-	cfg.DayThreshold = "100.9"
+	cfg.DayThreshold = "101"
 	cfg.WeekThreshold = "400.01"
 	result, err = f.check(t, cfg)
 	if err != nil || len(result.Sent) != 0 {
-		t.Fatalf("自定义周线阈值应生效：%+v %v", result, err)
+		t.Fatalf("自定义日涨幅与周线阈值均未达标时不应通知：%+v %v", result, err)
 	}
-	cfg.WeekThreshold = "400"
-	cfg.DayThreshold = "101"
-	result, err = f.check(t, cfg)
-	if err != nil || len(result.Sent) != 0 {
-		t.Fatalf("自定义日涨幅严格比较：%+v %v", result, err)
-	}
+	cfg.StatePath = t.TempDir() + "/daily_only.json"
 	cfg.DayThreshold = "100.9"
+	cfg.WeekThreshold = "400.01"
 	result, err = f.check(t, cfg)
-	if err != nil || len(result.Sent) != 1 {
-		t.Fatalf("自定义门槛通过：%+v %v", result, err)
+	if err != nil || len(result.Sent) != 1 || result.Sent[0].MatchReason != monitor.MatchDaily {
+		t.Fatalf("自定义日涨幅阈值达标应触发：%+v %v", result, err)
+	}
+	cfg.StatePath = t.TempDir() + "/week_only.json"
+	cfg.DayThreshold = "101"
+	cfg.WeekThreshold = "400"
+	result, err = f.check(t, cfg)
+	if err != nil || len(result.Sent) != 1 || result.Sent[0].MatchReason != monitor.MatchWeek {
+		t.Fatalf("自定义周线阈值达标应触发：%+v %v", result, err)
+	}
+	cfg.StatePath = t.TempDir() + "/both.json"
+	cfg.DayThreshold = "100.9"
+	cfg.WeekThreshold = "400"
+	result, err = f.check(t, cfg)
+	if err != nil || len(result.Sent) != 1 || result.Sent[0].MatchReason != monitor.MatchBoth {
+		t.Fatalf("自定义门槛双达标应触发：%+v %v", result, err)
+	}
+}
+
+func TestCheckTriggersOnDailyGainOnlyAndShowsMatchReason(t *testing.T) {
+	f := newFixture(t)
+	f.add("DAILYUSDT", "125.5", "8", "18.04", "10", "12")
+	// 最近一根已收盘周线收跌 -10%，低于默认 20% 门槛，但 24 小时涨幅超过 100%。
+	f.weeks["DAILYUSDT"][1][4] = "9"
+	result, err := f.check(t, f.config())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Sent) != 1 || len(f.messages) != 1 {
+		t.Fatalf("仅 24 小时涨幅达标应触发上涨提醒：result=%+v messages=%v", result, f.messages)
+	}
+	for _, want := range []string{
+		"上涨提醒\n合约：DAILYUSDT",
+		"命中条件：24 小时涨幅\n",
+		"涨幅排名：1",
+		"24 小时涨幅：125.5%",
+		"已收盘周线涨幅：-10%",
+		"周线区间：2026-01-05T00:00:00Z 至 2026-01-11T23:59:59.999Z",
+		"24 小时参考起点价：8",
+		"最新成交价：18.04",
+		"检查时间：2026-01-12T01:02:03Z",
+	} {
+		if !strings.Contains(f.messages[0], want) {
+			t.Errorf("上涨提醒缺少 %q：%s", want, f.messages[0])
+		}
+	}
+}
+
+func TestCheckTriggersOnClosedWeeklyGainOnlyIncludingLowAndNegativeDaily(t *testing.T) {
+	f := newFixture(t)
+	// TopN=4 内包含：排除合约、低日涨周涨达标、均不达标、负日涨周涨达标；第 5 名在榜外即便周涨达标也不触发且不采周线。
+	f.add("EXCLUDEDUSDT", "50", "10", "15", "10", "12")
+	f.add("LOWDAYUSDT", "5.5", "10", "10.55", "10", "12")
+	f.weeks["LOWDAYUSDT"][1][4] = "12.5" // +25%
+	f.add("NEITHERUSDT", "1", "10", "10.1", "10", "12")
+	f.weeks["NEITHERUSDT"][1][4] = "11.5" // +15%
+	f.add("NEGDAYUSDT", "-3.25", "10", "9.675", "10", "12")
+	f.weeks["NEGDAYUSDT"][1][4] = "12" // +20%
+	f.add("OUTSIDEUSDT", "-10", "10", "9", "10", "12")
+	f.weeks["OUTSIDEUSDT"][1][4] = "50" // +400%，但排名第 5
+
+	cfg := f.config()
+	cfg.TopN = 4
+	cfg.Excluded = []string{"EXCLUDEDUSDT"}
+	result, err := f.check(t, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantKlines := []string{"LOWDAYUSDT", "NEITHERUSDT", "NEGDAYUSDT"}
+	if strings.Join(f.klineRequests, ",") != strings.Join(wantKlines, ",") {
+		t.Fatalf("应仅对前 N 内未排除且价格有效的合约采集周线：got=%v want=%v", f.klineRequests, wantKlines)
+	}
+	if len(result.Sent) != 2 || len(f.messages) != 1 {
+		t.Fatalf("仅低日涨与负日涨的周线达标合约应触发并合并发送：result=%+v messages=%v", result, f.messages)
+	}
+	if result.Sent[0].Symbol != "LOWDAYUSDT" || result.Sent[0].Rank != 2 || result.Sent[0].MatchReason != monitor.MatchWeek {
+		t.Fatalf("第 1 条结果不正确：%+v", result.Sent[0])
+	}
+	if result.Sent[1].Symbol != "NEGDAYUSDT" || result.Sent[1].Rank != 4 || result.Sent[1].MatchReason != monitor.MatchWeek {
+		t.Fatalf("第 2 条结果不正确：%+v", result.Sent[1])
+	}
+	msg := f.messages[0]
+	for _, want := range []string{
+		"合约：LOWDAYUSDT\n命中条件：已收盘周线涨幅\n涨幅排名：2\n24 小时涨幅：5.5%\n已收盘周线涨幅：25%",
+		"合约：NEGDAYUSDT\n命中条件：已收盘周线涨幅\n涨幅排名：4\n24 小时涨幅：-3.25%\n已收盘周线涨幅：20%",
+	} {
+		if !strings.Contains(msg, want) {
+			t.Errorf("通知正文缺少 %q：%s", want, msg)
+		}
+	}
+	for _, forbidden := range []string{"EXCLUDEDUSDT", "NEITHERUSDT", "OUTSIDEUSDT"} {
+		if strings.Contains(msg, forbidden) {
+			t.Errorf("不应通知 %s：%s", forbidden, msg)
+		}
 	}
 }
